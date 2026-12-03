@@ -33,6 +33,7 @@ LangChain/LangGraph 已接入主链路（interrupt/resume、checkpointer、custo
 - 任务 12-1：失败归因与答案一致性提优——新增 `--ids/--diagnostics`；planner 约束月份 YYYY-MM、差值方向 A-B、单行单列、COUNT(*)、CTE 最终 SELECT；repair 按错误类型加提示；全量 150 题一次 98.0%（147/150）、自修复后 99.3%（149/150）、异常 100%、澄清 100%；修正 tra-043 标准答案 1744→949
 - 任务 13-1：评估后选用 LangChain 优化——`llm/langchain_adapter.py`（ChatLiteLLM→LLMAdapter）、`agent/graph.py`（LangGraph StateGraph：clarify interrupt → plan → execute 条件重试 → chart → conclude → memory）、`agent/results.py`、`rag/langchain_retriever.py`；`Orchestrator` 改为图薄封装，进度走 `stream_mode="custom"`；365 项单测全绿；真实模型 10 题冒烟 10/10（一次成功/自修复/异常/澄清 100%）
 - 任务 14-1：LangGraph 主链路全量 150 题复跑——一次 98.0%（147/150）、自修复后 99.3%（149/150）、异常 100%、澄清 100%，与切换前完全一致；唯一失败 ord-021（DEBT-025），tra-017/tra-029 自修复后通过
+- 任务 15-1：澄清异常相关性升级——新增 `LLMRelevanceJudge` 按问题语义收窄相关异常，真实模型模式启用；空结果/失败回落关键词启发式（只收窄不放大）；DEBT-009 还清、SQL 语义缺口登记 DEBT-030；澄清评测 150/150、异常召回 12/12
 
 
 ## 进行中
@@ -40,6 +41,7 @@ LangChain/LangGraph 已接入主链路（interrupt/resume、checkpointer、custo
 
 ## 下一步
 - 还 DEBT-029：合并图内重试与 Repairer 重复、换持久化 checkpointer
+- 还 DEBT-030：异常相关性结合真实 SQL 引用列（可选真实模型复跑验证语义收窄）
 
 ## 阻塞与风险
 - 非阻塞：DEBT-029 图内重试与 Repairer 重复、checkpointer 进程内 pickle；150 题全量已验证无回退，代码问题未还
@@ -47,7 +49,7 @@ LangChain/LangGraph 已接入主链路（interrupt/resume、checkpointer、custo
 - 非阻塞：DEBT-023 LLM 结论未纳入评测；DEBT-022 图表 50 点上限、无多序列
 - 非阻塞：DEBT-021 Excel/SQLite 仅单表；DEBT-019 RAG 模板问法；DEBT-016/017 路由与问答简化
 - 非阻塞：DEBT-015 多轮未缓存可查询结果；DEBT-013 比对仍为启发式（本轮未发现误判）
-- 非阻塞：DEBT-012 只读校验非完整 AST；DEBT-009/010/011 澄清启发式与回退
+- 非阻塞：DEBT-012 只读校验非完整 AST；DEBT-030 澄清相关性未结合真实 SQL；DEBT-010/011 澄清启发式与回退
 - 非阻塞：DEBT-007/008 主键与脏数值启发式；DEBT-003 CSV 编码回退；DEBT-006 费用依赖 provider 字段
 
 ## 关键入口

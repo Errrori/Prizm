@@ -9,7 +9,9 @@ from prizm.agent.clarify import (
     ClarificationRequest,
     ClarifyGate,
     LLMAmbiguityJudge,
+    LLMRelevanceJudge,
     parse_ambiguity_response,
+    parse_relevance_response,
 )
 from prizm.llm.adapter import LLMError, MockLLM
 from prizm.profiling.models import ProfileReport
@@ -54,6 +56,18 @@ class StaticJudge:
         question: str,
         profile: ProfileReport,
     ) -> ClarificationRequest | None:
+        self.calls.append(question)
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+class StaticRelevanceJudge:
+    def __init__(self, result: frozenset[str] | Exception) -> None:
+        self.result = result
+        self.calls: list[str] = []
+
+    def judge(self, question: str, profile: ProfileReport) -> frozenset[str]:
         self.calls.append(question)
         if isinstance(self.result, Exception):
             raise self.result
@@ -174,6 +188,101 @@ def test_llm_judge_error_does_not_force_clarification() -> None:
     decision = gate.judge("按渠道统计销售额", profile_frame(clean_frame()))
 
     assert decision.needs_clarification is False
+
+
+def test_llm_relevance_narrows_anomaly_requests() -> None:
+    judge = StaticRelevanceJudge(frozenset({"dirty_numeric_format"}))
+    gate = ClarifyGate(relevance_judge=judge)
+
+    decision = gate.judge("统计销售额", profile_frame(dirty_frame()))
+
+    assert {request.code for request in decision.requests} == {"dirty_numeric_format"}
+    assert judge.calls == ["统计销售额"]
+
+
+def test_llm_relevance_empty_falls_back_to_heuristic() -> None:
+    judge = StaticRelevanceJudge(frozenset())
+    gate = ClarifyGate(relevance_judge=judge)
+
+    decision = gate.judge("统计销售额", profile_frame(dirty_frame()))
+
+    assert {request.code for request in decision.requests} == ALL_ANOMALY_CODES
+    assert judge.calls == ["统计销售额"]
+
+
+def test_llm_relevance_error_falls_back_to_heuristic() -> None:
+    judge = StaticRelevanceJudge(LLMError("boom"))
+    gate = ClarifyGate(relevance_judge=judge)
+
+    decision = gate.judge("统计销售额", profile_frame(dirty_frame()))
+
+    assert {request.code for request in decision.requests} == ALL_ANOMALY_CODES
+
+
+def test_llm_relevance_skipped_for_vague_question() -> None:
+    judge = StaticRelevanceJudge(frozenset({"dirty_numeric_format"}))
+    gate = ClarifyGate(relevance_judge=judge)
+
+    decision = gate.judge("分析一下这数据", profile_frame(dirty_frame()))
+
+    assert {request.code for request in decision.requests} == ALL_ANOMALY_CODES
+    assert judge.calls == []
+
+
+def test_llm_relevance_still_skips_confirmed_codes() -> None:
+    judge = StaticRelevanceJudge(frozenset(ALL_ANOMALY_CODES))
+    gate = ClarifyGate(relevance_judge=judge)
+    gate.confirm("missing_values", "剔除含缺失的行")
+
+    decision = gate.judge("统计销售额", profile_frame(dirty_frame()))
+
+    codes = {request.code for request in decision.requests}
+    assert "missing_values" not in codes
+    assert codes == ALL_ANOMALY_CODES - {"missing_values"}
+
+
+def test_parse_relevance_filters_unknown_codes() -> None:
+    result = parse_relevance_response(
+        json.dumps({"relevant": ["missing_values", "unknown_code"]}),
+        valid_codes={"missing_values", "dirty_numeric_format"},
+    )
+
+    assert result == frozenset({"missing_values"})
+
+
+def test_parse_relevance_empty_list_is_valid() -> None:
+    result = parse_relevance_response(
+        json.dumps({"relevant": []}),
+        valid_codes={"missing_values"},
+    )
+
+    assert result == frozenset()
+
+
+def test_parse_relevance_invalid_json_raises() -> None:
+    with pytest.raises(ValueError, match="JSON"):
+        parse_relevance_response("not json", valid_codes={"missing_values"})
+
+
+def test_parse_relevance_requires_string_list() -> None:
+    with pytest.raises(ValueError, match="relevant"):
+        parse_relevance_response(
+            json.dumps({"relevant": "missing_values"}),
+            valid_codes={"missing_values"},
+        )
+
+
+def test_llm_relevance_judge_uses_model_response() -> None:
+    llm = MockLLM(json.dumps({"relevant": ["dirty_numeric_format"]}))
+    judge = LLMRelevanceJudge(llm)
+
+    result = judge.judge("统计销售额", profile_frame(dirty_frame()))
+
+    assert result == frozenset({"dirty_numeric_format"})
+    assert llm.calls
+    prompt = llm.calls[0][1]["content"]
+    assert "dirty_numeric_format" in prompt
+    assert "sales" in prompt
 
 
 def test_confirmed_ambiguity_is_scoped_to_the_same_question() -> None:

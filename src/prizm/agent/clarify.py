@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -136,6 +136,15 @@ _LLM_AMBIGUITY_PROMPT = """你是数据分析的澄清门禁。
 - 问题模糊（如“分析一下这数据”）时 ambiguous 为 true，并给出 2-4 个关注方向。
 - 问题不是数据分析问题、或已足够明确时，一律 ambiguous=false。"""
 
+_LLM_RELEVANCE_PROMPT = """你是数据分析的澄清门禁。
+判断下列体检异常是否会影响用户这个问题的统计结果或正确回答。
+只输出一个 JSON 对象，不要输出解释或 Markdown，结构：
+{"relevant": ["异常code", ...]}
+规则：
+- relevant 只能从“可选异常 code”中选择。
+- 与问题无关的异常不要列入。
+- 全部无关时返回 {"relevant": []}。"""
+
 
 @dataclass(frozen=True, slots=True)
 class ClarificationOption:
@@ -176,8 +185,16 @@ class AmbiguityJudge(Protocol):
     ) -> ClarificationRequest | None: ...
 
 
+class AnomalyRelevanceJudge(Protocol):
+    def judge(self, question: str, profile: ProfileReport) -> frozenset[str]: ...
+
+
 class AmbiguityParseError(ValueError):
     """LLM 的模糊判定输出无法解析。"""
+
+
+class RelevanceParseError(ValueError):
+    """LLM 的异常相关性判定输出无法解析。"""
 
 
 @dataclass
@@ -193,6 +210,19 @@ class LLMAmbiguityJudge:
         )
 
 
+@dataclass
+class LLMRelevanceJudge:
+    """用 LLM 判断哪些体检异常与问题相关；解析失败由调用方回退到启发式。"""
+
+    llm: LLMAdapter
+
+    def judge(self, question: str, profile: ProfileReport) -> frozenset[str]:
+        return parse_relevance_response(
+            self.llm.complete(build_relevance_messages(question, profile)).text,
+            valid_codes={anomaly.code for anomaly in profile.anomalies},
+        )
+
+
 class ClarifyGate:
     """在规划前判定是否需要澄清；按会话记录已确认口径。"""
 
@@ -200,9 +230,11 @@ class ClarifyGate:
         self,
         *,
         ambiguity_judge: AmbiguityJudge | None = None,
+        relevance_judge: AnomalyRelevanceJudge | None = None,
         confirmed: Mapping[str, str] | None = None,
     ) -> None:
         self._ambiguity_judge = ambiguity_judge
+        self._relevance_judge = relevance_judge
         self._confirmed: dict[str, str] = dict(confirmed or {})
         self._confirmed_questions: dict[str, str] = {}
         self._last_question = ""
@@ -225,11 +257,18 @@ class ClarifyGate:
     def judge(self, question: str, profile: ProfileReport) -> ClarifyDecision:
         text = question.strip()
         self._last_question = text
+        groups = _group_anomalies(profile.anomalies)
+        relevance = self._relevance_codes(text, profile, groups)
         requests: list[ClarificationRequest] = []
-        for code, anomalies in _group_anomalies(profile.anomalies).items():
+        for code, anomalies in groups.items():
             if code in self._confirmed:
                 continue
-            if not _group_is_relevant(text, anomalies):
+            relevant = (
+                code in relevance
+                if relevance is not None
+                else _group_is_relevant(text, anomalies)
+            )
+            if not relevant:
                 continue
             requests.append(_build_anomaly_request(code, anomalies))
         if not requests and text not in self._confirmed_questions:
@@ -237,6 +276,28 @@ class ClarifyGate:
             if ambiguity is not None:
                 requests.append(ambiguity)
         return ClarifyDecision(tuple(requests))
+
+    def _relevance_codes(
+        self,
+        question: str,
+        profile: ProfileReport,
+        groups: Mapping[str, Sequence[Anomaly]],
+    ) -> frozenset[str] | None:
+        if self._relevance_judge is None or not groups:
+            return None
+        if _looks_ambiguous(question):
+            return None
+        if all(code in self._confirmed for code in groups):
+            return None
+        try:
+            relevant = self._relevance_judge.judge(question, profile)
+        except (LLMError, ValueError):
+            # DEBT-030: 语义判定失败时回退关键词启发式, 仍未结合真实 SQL 语义。
+            return None
+        # 只收窄不放大: 模型返回空集合时回落启发式, 避免误判造成漏问。
+        if not relevant:
+            return None
+        return relevant
 
     def confirm(self, code: str, choice: str, *, question: str | None = None) -> None:
         if not code or not choice:
@@ -342,6 +403,60 @@ def _default_ambiguity_options() -> tuple[ClarificationOption, ...]:
     )
 
 
+def build_relevance_messages(question: str, profile: ProfileReport) -> list[Message]:
+    groups = _group_anomalies(profile.anomalies)
+    codes = "、".join(groups) or "（无）"
+    return [
+        {"role": "system", "content": _LLM_RELEVANCE_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                f"可选异常 code：{codes}\n"
+                f"异常清单：\n{_format_anomaly_lines(groups)}\n"
+                f"用户问题：{question.strip()}"
+            ),
+        },
+    ]
+
+
+def _format_anomaly_lines(groups: Mapping[str, Sequence[Anomaly]]) -> str:
+    lines: list[str] = []
+    for code, anomalies in groups.items():
+        columns = _unique_columns(anomalies)
+        count = sum(anomaly.count for anomaly in anomalies)
+        if columns:
+            lines.append(f"- {code}：列 {'、'.join(columns)}（共 {count} 处）")
+        else:
+            lines.append(f"- {code}：全表（共 {count} 处）")
+    return "\n".join(lines) or "（无异常）"
+
+
+def parse_relevance_response(
+    text: str,
+    *,
+    valid_codes: Iterable[str],
+) -> frozenset[str]:
+    raw = text.strip()
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start == -1 or end < start:
+        raise RelevanceParseError("相关性判定未返回 JSON 对象")
+    try:
+        payload = json.loads(raw[start : end + 1])
+    except json.JSONDecodeError as exc:
+        raise RelevanceParseError(f"相关性判定 JSON 解析失败: {exc.msg}") from exc
+    if not isinstance(payload, dict):
+        raise RelevanceParseError("相关性判定必须是 JSON 对象")
+
+    relevant = payload.get("relevant")
+    if not isinstance(relevant, list) or not all(
+        isinstance(item, str) for item in relevant
+    ):
+        raise RelevanceParseError("relevant 必须是字符串数组")
+    allowed = set(valid_codes)
+    return frozenset(item for item in relevant if item in allowed)
+
+
 def _looks_ambiguous(question: str) -> bool:
     text = question.strip()
     if not text:
@@ -359,7 +474,7 @@ def _group_anomalies(anomalies: Sequence[Anomaly]) -> dict[str, tuple[Anomaly, .
 
 
 def _group_is_relevant(question: str, anomalies: Sequence[Anomaly]) -> bool:
-    # DEBT-009: 异常相关性按关键词与列名出现判断, 未结合 SQL 语义。
+    # DEBT-030: 启发式兜底按关键词与列名出现判断, 未结合真实 SQL 语义。
     if _looks_ambiguous(question):
         return True
     if any(keyword in question for keyword in _AGGREGATION_KEYWORDS):

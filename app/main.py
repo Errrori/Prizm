@@ -9,7 +9,7 @@ import chainlit as cl
 import duckdb
 from app.streaming import run_streamed
 
-from prizm.agent.clarify import ClarifyGate, LLMAmbiguityJudge
+from prizm.agent.clarify import ClarifyGate, LLMAmbiguityJudge, LLMRelevanceJudge
 from prizm.agent.composer import ConclusionComposer
 from prizm.agent.orchestrator import (
     Answer,
@@ -111,11 +111,15 @@ async def on_chat_start() -> None:
         ledger=_usage_ledger,
     )
     ambiguity_judge = None if settings.is_mock else LLMAmbiguityJudge(llm)
+    relevance_judge = None if settings.is_mock else LLMRelevanceJudge(llm)
     orchestrator = Orchestrator(
         connector,
         engine,
         Planner(llm),
-        clarify_gate=ClarifyGate(ambiguity_judge=ambiguity_judge),
+        clarify_gate=ClarifyGate(
+            ambiguity_judge=ambiguity_judge,
+            relevance_judge=relevance_judge,
+        ),
         conclusion_composer=None if settings.is_mock else ConclusionComposer(llm),
     )
     generated_entries = build_data_dictionary(

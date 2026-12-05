@@ -36,7 +36,7 @@ from eval.metrics import (
     summarize,
 )
 
-from prizm.agent.orchestrator import Answer, Clarification, Orchestrator
+from prizm.agent.orchestrator import Answer, Clarification, Orchestrator, Refusal
 from prizm.agent.planner import Planner
 from prizm.agent.repair import (
     MAX_REPAIR_ATTEMPTS,
@@ -459,6 +459,35 @@ def _run_turn(
             clarification_triggered=True,
             attempts=1,
             error=error,
+        )
+
+    if isinstance(result, Refusal):
+        _emit_diagnostic(
+            on_diagnostic,
+            TaskDiagnostic(
+                task_id=task.id,
+                category=task.category,
+                dataset=task.dataset,
+                question=task.question,
+                expected=task.expected,
+                result_kind="refusal",
+                sql=None,
+                columns=[],
+                rows=[],
+                attempts=1,
+                error="误拒答",
+                matched=False,
+                session=task.session,
+            ),
+        )
+        return TaskOutcome(
+            task_id=task.id,
+            category=task.category,
+            first_pass_ok=False,
+            final_ok=False,
+            expected_clarification=task.expects_clarification,
+            attempts=1,
+            error="误拒答",
         )
 
     if isinstance(result, DictionaryAnswer):

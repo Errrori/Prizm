@@ -42,6 +42,15 @@ class Clarification:
     trace: Trace | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class Refusal:
+    question: str
+    code: str
+    reason: str
+    message: str
+    trace: Trace | None = None
+
+
 def format_result_table(frame: pd.DataFrame, *, max_rows: int = 20) -> str:
     """把结果 DataFrame 渲染成可直接展示的文本表格。"""
     if frame.empty:

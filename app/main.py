@@ -15,9 +15,11 @@ from prizm.agent.orchestrator import (
     Answer,
     Clarification,
     Orchestrator,
+    Refusal,
     format_result_table,
 )
 from prizm.agent.planner import Planner, build_mock_plan_response
+from prizm.agent.refusal import LLMScopeJudge, RefusalGate
 from prizm.agent.repair import RepairFailed
 from prizm.agent.trace import Trace
 from prizm.config import get_settings
@@ -121,6 +123,9 @@ async def on_chat_start() -> None:
             relevance_judge=relevance_judge,
         ),
         conclusion_composer=None if settings.is_mock else ConclusionComposer(llm),
+        refusal_gate=RefusalGate(
+            scope_judge=None if settings.is_mock else LLMScopeJudge(llm),
+        ),
     )
     generated_entries = build_data_dictionary(
         orchestrator.dataframe,
@@ -163,7 +168,7 @@ async def on_message(message: cl.Message) -> None:
         ).send()
         return
 
-    result: Answer | Clarification | DictionaryAnswer
+    result: Answer | Clarification | DictionaryAnswer | Refusal
     streamed: cl.Message | None = None
     try:
         result, streamed = await run_streamed(orchestrator.ask, message.content)
@@ -201,6 +206,9 @@ async def on_message(message: cl.Message) -> None:
         return
 
     elements = _trace_elements(orchestrator.last_trace)
+    if isinstance(result, Refusal):
+        await cl.Message(content=result.message, elements=elements).send()
+        return
     if isinstance(result, DictionaryAnswer):
         await cl.Message(content=result.text, elements=elements).send()
         return

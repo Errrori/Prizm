@@ -56,6 +56,8 @@ flowchart TD
 
     PROF -->|紧凑体检报告| ORC
     ORC -->|Schema + 统计摘要 + 样本| LLM[LLM Adapter<br/>litellm]
+    ORC -->|超出范围 / 不支持 / 缺数据 / 不安全| REF[拒答门禁]
+    REF --> UI
     ORC -->|异常未确认 / 问题模糊| CLR[Clarify 澄清门禁]
     CLR --> UI
 
@@ -77,7 +79,7 @@ flowchart TD
 
 1. **接入**：Connector 把 CSV/Excel/SQLite 读取并注册为 DuckDB 视图（SQLite 用 stdlib `sqlite3`/pandas 读出后注册，避免扩展联网下载）。
 2. **体检**：Profiler 产出紧凑报告（行列/类型/缺失/分布/重复分主键/脏格式/5 行样本），作为 prompt 上下文注入。
-3. **澄清门禁**：Orchestrator 在生成前判断——体检存在未确认异常、或问题有多种解读 → 反问，不进入执行。
+3. **拒答与澄清门禁**：先判断问题是否无关、超出 MVP 能力、缺数据或不安全 → 直接拒答；再判断体检存在未确认异常、或问题有多种解读 → 反问；两种情况都不进入执行。
 4. **规划**：LLM 输出 **DuckDB SQL** + 可选 **chart spec**（类型/x/y/聚合/标题），不产出可执行 Python。
 5. **执行**：DuckDB 以只读连接执行，启用 `memory_limit` / `threads` / 超时。
 6. **自修复**：报错 → 格式化错误回传 → 重新生成 SQL，总尝试最多 3 次（含首次，首次失败后最多再修复 2 次）。
@@ -153,6 +155,13 @@ flowchart TD
 - **代价**：图内条件重试与 `Repairer` 逻辑重复；checkpointer 为进程内且以 pickle 兜底存 DataFrame；150 题真实模型复跑需 key/额度，尚未在本轮执行（见 DEBT-029）。
 - **重估条件**：需要跨重启恢复会话、多副本部署，或统一重试逻辑/持久化记忆时。
 
+### ADR-0011 拒答门禁：确定性优先 + LLM 语义判定（失败放行）
+- **决策**：新增 `agent/refusal.py`，将拒答分为 `out_of_scope / unsupported_task / missing_data / unsafe_request` 四类。`Orchestrator` 在字典路由前跑确定性 `precheck`（问候/闲聊、密钥与写操作、明确不支持的预测/导出/系统能力），字典无命中转为 `out_of_scope` 拒答；分析图在 `clarify_check` 前增加 `refusal_check` 节点，确定性规则未命中时再调用可选 `LLMScopeJudge` 按 schema 与问题语义判断。模型调用/解析失败或不确定时放行，确定性规则负责高置信安全与能力拦截。命中后返回 `Refusal` 结果并写入 `Trace(execution_status="refused")`，不生成 SQL、不执行、不写多轮记忆。
+- **理由**：在“可信优先”下，无关/不支持/缺数据/不安全请求不应进入澄清或规划；确定性规则保证安全底线且不耗额度，LLM 补语义范围判断，失败放行避免新增误杀点。
+- **被否**：① 纯 LLM 判定——模型抖动或注入会影响安全边界；② 纯关键词——无法覆盖语义无关与缺字段；③ 把拒答混入澄清——混淆“口径确认”与“能力边界”。
+- **代价**：真实模型模式下每个非字典分析问题多一次范围判定调用；`missing_data` 与 `out_of_scope` 的语义判断依赖模型；暂无独立拒答评测集（见 DEBT-031）。
+- **重估条件**：接入真实用户前，或拒答出现误拒/漏拒、需要对外报告拒答指标时，补独立评测集与更确定性的规则。
+
 ## 6. 不变量（不可违背）
 
 - **密钥**：仅来自环境变量，只存内存；不落盘、不打日志、不进仓库。
@@ -168,6 +177,7 @@ flowchart TD
 | P0 数据体检 | `profiling/`（自研；`eval/anomaly_expectations.json` + `run_eval` 校验埋雷集检出率 100%） |
 | P0 对话式分析 | `agent/orchestrator` + `agent/planner` + `engine/duckdb` + `viz/charts` + `agent/composer` |
 | P0 澄清机制 | `agent/clarify`（该问就问 / 不该问不问） |
+| P0 拒答机制 | `agent/refusal`（范围 / 能力 / 缺数据 / 安全） |
 | P1 自修复 | `agent/repair`（≤3 次） |
 | P1 多轮上下文 | `agent/memory` + 会话缓存 |
 | P1 RAG 字典问答 | `rag/`（BM25 起步） |
@@ -195,7 +205,7 @@ Prizm/
 │  ├─ datasource/            # base / csv / excel / sqlite connector
 │  ├─ engine/duckdb_engine.py# SQL 执行 + 限额
 │  ├─ profiling/             # profiler / checks / models
-│  ├─ agent/                 # orchestrator / graph（LangGraph 编排）/ results / clarify / planner / repair / memory / trace / composer / prompts
+│  ├─ agent/                 # orchestrator / graph（LangGraph 编排）/ results / clarify / refusal / planner / repair / memory / trace / composer / prompts
 │  ├─ sandbox/               # policy / executor / runner（pandas 兜底）
 │  ├─ rag/                   # index / retriever / langchain_retriever / ingest
 │  ├─ viz/charts.py          # chart spec → matplotlib PNG
@@ -212,6 +222,7 @@ Prizm/
 - `prizm.llm.adapter`：协议 `LLMAdapter.complete(messages, temperature=0.0) -> Completion(text, usage)`，可选能力 `StreamingLLM.stream(messages, temperature=0.0) -> Iterator[str]`（逐块产出文本，usage 取流末尾）；`MockLLM`（默认，流式按固定片长切分）与 `LiteLLMAdapter`（`litellm` 仅在此文件内，流式用 `stream=True` + `stream_options={"include_usage": True}` 并在结束时记账），`build_llm(settings, *, response=None, ledger=None, daily_token_budget=None)` 按模型配置切换。真实模型按模型名判定 provider（qwen→dashscope / claude→anthropic / 其余→openai），只取对应 provider 的 key，缺 key 抛 `LLMConfigError`；`PRIZM_LLM_API_BASE` 显式作为 `api_base` 传给 litellm，不依赖其隐式读 `.env`；import 前强制 `LITELLM_MODE=PROD` 与本地成本表，`max_retries` 透传 `num_retries` 处理限流/抖动。传入 `ledger` 时每次调用前检查额度、调用后记录 token/费用。
 - `prizm.utils.tokens`：`Usage(prompt_tokens, completion_tokens, total_tokens, cost_usd)`、`Completion(text, usage)`、`UsageLedger` 协议、`DailyUsageLedger`（进程内，线程安全）、`SqliteUsageLedger(path)`（按自然日 upsert，重启与同机多进程共享）、`SessionTurnCounter`（单会话次数限制，0 表示不限）、`QuotaExceededError`。
 - `prizm.agent.clarify`：`ClarifyGate.judge(question, profile) -> ClarifyDecision(requests)` 在规划前判定是否反问；异常按类型分组（完全重复/主键重复/缺失/脏数值）；真实模型模式用 `LLMRelevanceJudge` 按问题语义判断哪些异常相关（只收窄不放大：返回空集合或调用/解析失败时回退关键词启发式），模糊问题仍走保守的全量判定；`confirm(code, choice, question=None)` 记录会话级口径，`policy_summary()` 供 planner 注入；问题模糊时可用 `LLMAmbiguityJudge` 按 JSON 判定，判定失败回退关键词启发式；`parse_ambiguity_response` / `parse_relevance_response` 负责校验模型输出。
+- `prizm.agent.refusal`：`RefusalDecision(code, reason, message)`，`code ∈ out_of_scope / unsupported_task / missing_data / unsafe_request`；`RefusalGate.precheck(question)` 确定性拦截问候/闲聊、密钥、写操作、文件/命令执行与明确不支持的预测/导出/多用户/在线 API，`judge(question, profile)` 在确定性规则后调用可选 `LLMScopeJudge`；LLM 失败或解析失败时放行。`parse_scope_response` 校验模型 JSON。`Orchestrator` 在字典路由前跑 `precheck`，字典无命中转为 `out_of_scope` 拒答；图节点 `refusal_check` 位于 `clarify_check` 之前，命中直接返回 `Refusal`（定义在 `agent.results`），不生成 SQL、不执行、不写记忆。
 - `prizm.agent.memory.ConversationMemory(max_turns=5, prompt_max_chars=2000)`：保存最近轮次 `Turn(question, sql, columns, row_count, preview, chart)`，`add / clear / turns / format_for_prompt`；只注入问题、SQL、列、行数与前几行摘要，超长时优先保留最新轮次，不注入全量数据。
 - `prizm.agent.trace`：`TraceStep(name, status, summary, detail)`、`ProfileReference(code, column, count, reason)`、`Trace(question, steps, generated_sql, execution_status, profile_references, confirmed_policies, attempts, elapsed_ms)`；`to_panel_markdown()` 渲染“执行状态 + 生成 SQL + 引用体检结论 + 已确认口径 + 步骤时间线”。只保存摘要与引用，不保存全量数据、样本行或密钥。
 - `prizm.rag.ingest`：`DictionaryEntry(id, text, source, column)`；`build_data_dictionary(frame, profile=None, source=...)` 生成数据集概览 + 每列统计/示例/异常提示；`parse_dictionary_text(text, source=...)` 与 `load_dictionary_file(path)` 摄取 UTF-8/GBK 的 .md/.txt 说明文档并按段落/标题切片。
@@ -221,7 +232,7 @@ Prizm/
 - `prizm.agent.composer`：`Conclusion(text, source, fallback_reason)`、`template_conclusion(frame)`、`ConclusionComposer(llm).compose(question, sql, frame, chart=None, on_token=None) -> Conclusion`；传 `on_token` 且适配器支持 `stream` 时逐块回调文本，否则走 `complete`；prompt 只注入结果规模与前 10 行样本，LLM 失败/额度不足/空输出回退模板文本。
 - `prizm.agent.progress`：`ProgressEvent(kind ∈ step_start/step/conclusion_token, name, status, summary, detail, text)`、`ProgressSink`、`TokenSink`；编排通过可选回调对外发事件，`step_start` 表示步骤开始、`step` 表示同名步骤结束，不传回调时不产生事件、行为不变。`Repairer.run(..., progress=...)` 在规划/执行/自修复阶段发开始与结束事件。
 - `prizm.agent.repair.Repairer(planner, engine, max_attempts=3).run(question, view_name, frame, *, profile_summary=None, confirmed_policies=None, conversation_summary=None) -> RepairResult(plan, dataframe, attempts, history)`：总尝试不超过 3 次（含首次）；解析/校验/执行/超时错误回传错误类型与消息并重新规划，重试时保留多轮摘要；LLM 调用失败与额度超限不重试；耗尽抛 `RepairFailed(question, attempts, last_error, history)`。`format_repair_error` 不回传本机 traceback；`build_repair_feedback` 按错误类型附加提示（VARCHAR 日期先 CAST 或用 substr、缺 GROUP BY、缺 FROM、CTE 缺最终 SELECT）。
-- `prizm.agent.orchestrator.Orchestrator(connector, engine, planner, *, profile_options=None, primary_key=None, clarify_gate=None, repairer=None, memory=None, dictionary_qa=None, conclusion_composer=None).ask(question, *, progress=None) -> Answer | Clarification | DictionaryAnswer`（`resolve(value, *, progress=None)` 同）：构造时只加载一次数据并体检一次，`profile`/`dataframe`/`history`/`last_trace` 暴露状态；术语问题走 `DictionaryQA` 不生成 SQL；分析交由 `agent.graph`：`ask` 用新 `thread_id` 跑图，命中澄清时返回 `Clarification` 并通过 `pending_clarification` 暴露当前项，`resolve` 用 `Command(resume=...)` 逐项恢复；有 `progress` 时用 `graph.stream(stream_mode="custom")` 转发 `ProgressEvent`，否则 `invoke`；失败时设置 `last_trace` 后抛 `RepairFailed`；`Answer` 暴露 `chart / chart_png / conclusion / conclusion_source / attempts / repaired / repair_history / trace`，`Clarification` 暴露 `trace`；`Answer`/`Clarification`/`format_result_table` 定义在 `agent.results` 并由本模块 re-export。
+- `prizm.agent.orchestrator.Orchestrator(connector, engine, planner, *, profile_options=None, primary_key=None, clarify_gate=None, repairer=None, memory=None, dictionary_qa=None, conclusion_composer=None, refusal_gate=None).ask(question, *, progress=None) -> Answer | Clarification | DictionaryAnswer | Refusal`（`resolve(value, *, progress=None)` 同）：构造时只加载一次数据并体检一次，`profile`/`dataframe`/`history`/`last_trace` 暴露状态；术语问题走 `DictionaryQA` 不生成 SQL；分析交由 `agent.graph`：`ask` 用新 `thread_id` 跑图，命中澄清时返回 `Clarification` 并通过 `pending_clarification` 暴露当前项，`resolve` 用 `Command(resume=...)` 逐项恢复；有 `progress` 时用 `graph.stream(stream_mode="custom")` 转发 `ProgressEvent`，否则 `invoke`；失败时设置 `last_trace` 后抛 `RepairFailed`；`Answer` 暴露 `chart / chart_png / conclusion / conclusion_source / attempts / repaired / repair_history / trace`，`Clarification` 暴露 `trace`；`Answer`/`Clarification`/`format_result_table` 定义在 `agent.results` 并由本模块 re-export。
 - `eval/run_eval.py`：`tasks.jsonl` 每行一个任务，可选 `session` 字段；同一 `session` 的任务必须连续且使用同一数据集，`execute_tasks` 复用同一 Orchestrator 串接多轮上下文（不同会话各自独立引擎，会话内触发澄清后丢弃该会话）。`--execute` 用真实模型逐题执行，单题异常记录为 `TaskOutcome.error` 且不中断整批；`matches_expected` 按标量/记录列表做启发式比对；`--outcomes` 写 JSONL，`--results` 读取 JSONL 算指标。`--execute` 拒绝 mock，支持 `--limit / --max-attempts / --ids / --diagnostics`；`--ids` 仅执行指定任务并自动展开同 `session` 的前置任务，`--diagnostics` 输出 `TaskDiagnostic`（expected/sql/columns/rows≤20/attempts/error/matched）用于失败归因；`TaskOutcome` 含 `attempts / error`，`first_pass_ok` 按“最终正确且未触发自修复”判定，澄清类任务按门禁是否正确触发判定成功。`--anomaly-expectations` 读取数据集级预期异常代码，逐数据集体检一次并覆盖“数据异常检出率”指标（分母为预期异常代码数）。`eval/build_tasks.py` 用独立 pandas 计算生成并复核 150 条任务标准答案，`tests` 校验任务文件与该脚本一致。
 - `eval/anomaly_expectations.json`：映射脏数据集文件名到必须检出的异常代码集合（完全重复/主键重复/脏格式/缺失），供 `run_eval` 计算检出率。
 - `eval/run_clarify.py`：复用 `eval/tasks.jsonl` 与数据集，输出异常场景召回与整体触发准确率；默认规则/启发式，不调用真实模型。
@@ -230,5 +241,5 @@ Prizm/
 - 入口 `app/main.py`：Chainlit 上传 CSV / Excel(.xlsx) / SQLite（可选同时上传 .md/.txt 数据说明）→ 注册 DuckDB → 生成并展示体检报告与数据字典 → 提问；Excel 多工作表或 SQLite 多表时用动作消息让用户选一个；术语问题走 RAG 展示带出处的字典片段，分析问题展示结论 + 图表（`cl.Image`）+ SQL + 结果；真实模型模式挂载 `ConclusionComposer`，并同时用 `LLMAmbiguityJudge` / `LLMRelevanceJudge` 做澄清判定，mock 模式用模板结论与纯启发式门禁；用量台账按 `PRIZM_USAGE_LEDGER_PATH` 落 SQLite；`app/streaming.py` 的 `run_streamed` 把同步编排放到 `asyncio.to_thread` 运行，`progress` 事件经 `asyncio.Queue` 桥接：`step_start` 创建“进行中”的嵌套 `cl.Step`、`step` 按名称更新同一个步骤、结论用 `cl.Message.stream_token` 逐字输出并在结束后按权威文本校正（回退模板时亦一致），并用侧栏 `cl.Text` 展示透明面板（执行状态、生成 SQL、引用体检结论、已确认口径、图表/结论/尝试/修复记录）；`RepairFailed` 时展示最终错误与失败面板；mock 模式返回 `SELECT * FROM "<view>" LIMIT 5`。
 - 交付：`Dockerfile` 基于 `python:3.11-slim` + `uv.lock`，安装 Noto CJK 字体，非 root（uid 10001）、`/data` 持久化、`CHAINLIT_APP_ROOT=/data`，支持只读根文件系统；`README.md` 含架构图、快速开始、安全说明与最小评测结果。
 - `prizm.llm.langchain_adapter`：`LangChainLLMAdapter(chat, *, ledger=None, daily_token_budget=None)` 实现 `LLMAdapter`（`complete` / `stream`），把 dict 消息转 LangChain 消息、从 `usage_metadata` 取 token、按额度台账记账；`build_langchain_llm(settings, *, chat=None, response=None, ledger=None, daily_token_budget=None)` 在 mock 模式返回 `MockLLM`，支持注入 `chat` 单测，真实模式惰性导入 `ChatLiteLLM`。类型/文本提取辅助：`extract_usage`、`extract_text`。
-- `prizm.agent.graph`：`AnalysisState`（TypedDict）、`AnalysisDeps(planner, engine, frame, view_name, *, profile_summary, composer, clarify_gate, profile, memory, progress, streaming, max_attempts, conversation_summary, confirmed_policies)`、`build_analysis_graph(deps, *, memory=None, checkpointer=None)` 返回编译后的 `StateGraph`、`run_analysis_graph(question, *, deps, memory=None) -> Answer | Clarification`、`default_checkpointer()`（`MemorySaver` + pickle 兜底）、`initial_state`、`build_trace_from_state`、`build_failed_trace`、`repair_failed_from_state`。图节点：`clarify_check`（门禁判定并记录待澄清项）→ `clarify_ask`（`interrupt` 暂停，`Command(resume=...)` 恢复后逐项 `confirm`）→ plan → execute（首次成功时补写 `SQL 规划`/`自修复`/`执行` trace）→（失败且未达 `max_attempts` 走条件边回 plan）→ chart（失败只记 trace）→ conclude（composer 缺失或回退走模板；有 `progress` 或 `streaming` 时逐 token 发 `conclusion_token`）→ finalize（构造 `Answer`/`Trace` 并追加 memory `Turn`）。有进度回调时由 `Orchestrator` 用 `graph.stream(stream_mode="custom")` 转发 `ProgressEvent`，否则 `invoke`；耗尽重试由调用方抛 `RepairFailed`。
+- `prizm.agent.graph`：`AnalysisState`（TypedDict）、`AnalysisDeps(planner, engine, frame, view_name, *, profile_summary, composer, clarify_gate, profile, memory, progress, streaming, max_attempts, conversation_summary, confirmed_policies)`、`build_analysis_graph(deps, *, memory=None, checkpointer=None)` 返回编译后的 `StateGraph`、`run_analysis_graph(question, *, deps, memory=None) -> Answer | Clarification`、`default_checkpointer()`（`MemorySaver` + pickle 兜底）、`initial_state`、`build_trace_from_state`、`build_failed_trace`、`repair_failed_from_state`。图节点：`refusal_check`（拒答门禁，命中直接结束）→ `clarify_check`（门禁判定并记录待澄清项）→ `clarify_ask`（`interrupt` 暂停，`Command(resume=...)` 恢复后逐项 `confirm`）→ plan → execute（首次成功时补写 `SQL 规划`/`自修复`/`执行` trace）→（失败且未达 `max_attempts` 走条件边回 plan）→ chart（失败只记 trace）→ conclude（composer 缺失或回退走模板；有 `progress` 或 `streaming` 时逐 token 发 `conclusion_token`）→ finalize（构造 `Answer`/`Trace` 并追加 memory `Turn`）。有进度回调时由 `Orchestrator` 用 `graph.stream(stream_mode="custom")` 转发 `ProgressEvent`，否则 `invoke`；耗尽重试由调用方抛 `RepairFailed`。
 - `prizm.agent.results`：`Answer`、`Clarification`、`format_result_table`；从 `orchestrator` 拆出以避免与 `graph` 循环依赖，`orchestrator` 继续 re-export 保持旧导入路径可用。

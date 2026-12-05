@@ -21,6 +21,7 @@ _EXECUTION_LABELS = {
     "succeeded": "执行成功",
     "repaired": "自修复后成功",
     "failed": "执行失败",
+    "refused": "已拒答（未执行）",
     "not_run": "未执行（等待澄清或走数据字典）",
 }
 

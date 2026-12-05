@@ -9,9 +9,10 @@ from __future__ import annotations
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import cast
 
 import pandas as pd
-from langgraph.types import Command
+from langgraph.types import Command, StateSnapshot
 
 from prizm.agent.clarify import ClarificationOption, ClarificationRequest, ClarifyGate
 from prizm.agent.composer import ConclusionComposer
@@ -27,8 +28,9 @@ from prizm.agent.graph import (
 from prizm.agent.memory import ConversationMemory, Turn
 from prizm.agent.planner import Planner
 from prizm.agent.progress import ProgressEvent, ProgressSink
+from prizm.agent.refusal import OUT_OF_SCOPE, RefusalDecision, RefusalGate
 from prizm.agent.repair import MAX_REPAIR_ATTEMPTS, Repairer
-from prizm.agent.results import Answer, Clarification, format_result_table
+from prizm.agent.results import Answer, Clarification, Refusal, format_result_table
 from prizm.agent.trace import Trace, TraceStep
 from prizm.datasource.base import BaseConnector
 from prizm.engine.duckdb_engine import DuckDBEngine
@@ -60,6 +62,7 @@ class Orchestrator:
         memory: ConversationMemory | None = None,
         dictionary_qa: DictionaryQA | None = None,
         conclusion_composer: ConclusionComposer | None = None,
+        refusal_gate: RefusalGate | None = None,
     ) -> None:
         self._frame = connector.load()
         self._engine = engine
@@ -67,6 +70,7 @@ class Orchestrator:
         self._memory = memory or ConversationMemory()
         self._dictionary_qa = dictionary_qa
         self._conclusion_composer = conclusion_composer
+        self._refusal_gate = refusal_gate or RefusalGate()
         self._profile_options = profile_options or ProfileOptions()
         self._profile = profile_frame(
             self._frame,
@@ -93,6 +97,7 @@ class Orchestrator:
             ),
             composer=conclusion_composer,
             clarify_gate=self._clarify_gate,
+            refusal_gate=self._refusal_gate,
             profile=self._profile,
             memory=self._memory,
             max_attempts=max_attempts,
@@ -137,14 +142,26 @@ class Orchestrator:
         question: str,
         *,
         progress: ProgressSink | None = None,
-    ) -> Answer | Clarification | DictionaryAnswer:
+    ) -> Answer | Clarification | DictionaryAnswer | Refusal:
         if not question.strip():
             raise ValueError("问题不能为空")
         if self._pending is not None:
             raise RuntimeError("存在未完成的澄清，请先回答澄清问题")
         text = question.strip()
+        precheck = self._refusal_gate.precheck(text)
+        if precheck is not None:
+            return self._refusal_result(text, precheck, progress)
         if self._dictionary_qa is not None and is_dictionary_question(text):
             answer = self._dictionary_qa.answer(text)
+            if not answer.citations:
+                return self._refusal_result(
+                    text,
+                    RefusalDecision(
+                        OUT_OF_SCOPE,
+                        f"数据字典中未找到与“{text}”相关的条目",
+                    ),
+                    progress,
+                )
             steps = (
                 TraceStep("路由判定", "ok", "命中数据字典术语问题，走检索而非 SQL"),
                 TraceStep(
@@ -174,7 +191,7 @@ class Orchestrator:
         value: str,
         *,
         progress: ProgressSink | None = None,
-    ) -> Answer | Clarification:
+    ) -> Answer | Clarification | Refusal:
         """记录用户对当前澄清项的回复；全部澄清完成后恢复图并执行。"""
         pending = self._pending
         if pending is None:
@@ -190,19 +207,55 @@ class Orchestrator:
         self,
         question: str,
         progress: ProgressSink | None,
-    ) -> Answer | Clarification:
+    ) -> Answer | Clarification | Refusal:
         self._turn_seq += 1
         self._thread_id = f"{self._instance_id}:{self._turn_seq}"
         config = {"configurable": {"thread_id": self._thread_id}}
         snapshot = self._invoke(initial_state(question), config, progress)
         return self._handle(snapshot, question)
 
+    def _refusal_result(
+        self,
+        question: str,
+        decision: RefusalDecision,
+        progress: ProgressSink | None,
+    ) -> Refusal:
+        step = TraceStep(
+            "拒答判定",
+            "refused",
+            decision.message,
+            detail=decision.reason,
+        )
+        trace = Trace(
+            question=question,
+            steps=(step,),
+            execution_status="refused",
+        )
+        self._last_trace = trace
+        if progress is not None:
+            progress(
+                ProgressEvent(
+                    kind="step",
+                    name=step.name,
+                    status=step.status,
+                    summary=step.summary,
+                    detail=step.detail,
+                )
+            )
+        return Refusal(
+            question=question,
+            code=decision.code,
+            reason=decision.reason,
+            message=decision.message,
+            trace=trace,
+        )
+
     def _invoke(
         self,
         payload: object,
         config: dict,
         progress: ProgressSink | None,
-    ):
+    ) -> StateSnapshot:
         """有进度回调时走 LangGraph custom stream，否则直接 invoke。"""
         self._deps.progress = None
         self._deps.streaming = progress is not None
@@ -215,13 +268,13 @@ class Orchestrator:
                         progress(chunk)
         finally:
             self._deps.streaming = False
-        return self._graph.get_state(config)
+        return cast(StateSnapshot, self._graph.get_state(config))
 
     def _handle(
         self,
-        snapshot: object,
+        snapshot: StateSnapshot,
         question: str,
-    ) -> Answer | Clarification:
+    ) -> Answer | Clarification | Refusal:
         state = snapshot.values
         interrupts = getattr(snapshot, "interrupts", ()) or ()
         if interrupts:
@@ -241,12 +294,18 @@ class Orchestrator:
             )
 
         self._pending = None
+        if state.get("refused"):
+            refusal = state.get("refusal")
+            if not isinstance(refusal, Refusal):
+                raise RuntimeError("拒答状态缺少结果")
+            self._last_trace = refusal.trace
+            return refusal
         if state.get("failed"):
             self._last_trace = build_failed_trace(self._deps, state, question=question)
             raise repair_failed_from_state(question, state)
 
         answer = state.get("answer")
-        if answer is None:
+        if not isinstance(answer, Answer):
             raise RuntimeError("编排未产出结果")
         self._last_trace = answer.trace
         return answer
@@ -260,4 +319,10 @@ def _match_option(request: ClarificationRequest, value: str) -> ClarificationOpt
     raise ValueError(f"无效的澄清选项: {value!r}")
 
 
-__all__ = ["Answer", "Clarification", "Orchestrator", "format_result_table"]
+__all__ = [
+    "Answer",
+    "Clarification",
+    "Orchestrator",
+    "Refusal",
+    "format_result_table",
+]

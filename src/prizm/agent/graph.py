@@ -23,6 +23,7 @@ from prizm.agent.composer import Conclusion, ConclusionComposer, template_conclu
 from prizm.agent.memory import ConversationMemory, Turn
 from prizm.agent.planner import Plan, Planner, PlanParseError
 from prizm.agent.progress import ProgressEvent, ProgressSink
+from prizm.agent.refusal import RefusalGate
 from prizm.agent.repair import (
     MAX_REPAIR_ATTEMPTS,
     RepairAttempt,
@@ -30,7 +31,7 @@ from prizm.agent.repair import (
     build_repair_feedback,
     format_repair_error,
 )
-from prizm.agent.results import Answer, Clarification
+from prizm.agent.results import Answer, Clarification, Refusal
 from prizm.agent.trace import ProfileReference, Trace, TraceStep, policy_label
 from prizm.engine.duckdb_engine import (
     DuckDBEngine,
@@ -55,6 +56,8 @@ class AnalysisState(TypedDict, total=False):
     history: list[RepairAttempt]
     error: str | None
     failed: bool
+    refused: bool
+    refusal: Refusal | None
     needs_clarification: bool
     pending_requests: list[ClarificationRequest]
     clarify_index: int
@@ -79,6 +82,7 @@ class AnalysisDeps:
     profile_summary: str | None = None
     composer: ConclusionComposer | None = None
     clarify_gate: ClarifyGate | None = None
+    refusal_gate: RefusalGate | None = None
     profile: ProfileReport | None = None
     memory: ConversationMemory | None = None
     progress: ProgressSink | None = None
@@ -106,6 +110,7 @@ _CHECKPOINT_TYPES = (
     ("prizm.agent.clarify", "ClarificationOption"),
     ("prizm.agent.results", "Answer"),
     ("prizm.agent.results", "Clarification"),
+    ("prizm.agent.results", "Refusal"),
 )
 
 
@@ -179,11 +184,11 @@ def _conversation_summary(deps: AnalysisDeps) -> str | None:
     return deps.conversation_summary
 
 
-def _elapsed_ms(state: AnalysisState) -> float | None:
+def _elapsed_ms(state: Mapping[str, Any]) -> float | None:
     started = state.get("started_at")
-    if started is None:
+    if not isinstance(started, (int, float)) or isinstance(started, bool):
         return None
-    return (time.perf_counter() - started) * 1000
+    return (time.perf_counter() - float(started)) * 1000
 
 
 def _option_for(request: ClarificationRequest, value: str) -> ClarificationOption:
@@ -229,6 +234,54 @@ def _request_matches_anomaly(request: ClarificationRequest, anomaly: Anomaly) ->
 
 def _format_repair_history(history: Sequence[RepairAttempt]) -> str:
     return "\n".join(f"- 第 {item.attempt} 次：{item.error}" for item in history)
+
+
+def _refusal_check_node(deps: AnalysisDeps):
+    def node(state: AnalysisState) -> dict[str, Any]:
+        gate = deps.refusal_gate
+        if gate is None:
+            return {"refused": False, "refusal": None}
+
+        question = state["question"]
+        if deps.profile is None:
+            decision = gate.precheck(question)
+        else:
+            decision = gate.judge(question, deps.profile)
+        if decision is None:
+            return {"refused": False, "refusal": None}
+
+        step = TraceStep(
+            "拒答判定",
+            "refused",
+            decision.message,
+            detail=decision.reason,
+        )
+        steps = _append_step(state, step)
+        _emit_step(deps, step.name, step.status, step.summary, step.detail)
+        trace = Trace(
+            question=question,
+            steps=tuple(steps),
+            generated_sql=None,
+            execution_status="refused",
+            profile_references=tuple(state.get("references", [])),
+            confirmed_policies=tuple(_policies(deps).items()),
+            attempts=0,
+            elapsed_ms=_elapsed_ms(state),
+        )
+        refusal = Refusal(
+            question=question,
+            code=decision.code,
+            reason=decision.reason,
+            message=decision.message,
+            trace=trace,
+        )
+        return {
+            "refused": True,
+            "refusal": refusal,
+            "steps": steps,
+        }
+
+    return node
 
 
 def _clarify_check_node(deps: AnalysisDeps):
@@ -569,6 +622,10 @@ def _failed_node(deps: AnalysisDeps):
     return node
 
 
+def _route_after_refusal(state: AnalysisState) -> str:
+    return "refused" if state.get("refused") else "clarify_check"
+
+
 def _route_after_check(state: AnalysisState) -> str:
     return "clarify_ask" if state.get("needs_clarification") else "plan"
 
@@ -611,6 +668,7 @@ def build_analysis_graph(
     if memory is not None:
         deps = replace(deps, memory=memory)
     builder = StateGraph(AnalysisState)
+    builder.add_node("refusal_check", _refusal_check_node(deps))
     builder.add_node("clarify_check", _clarify_check_node(deps))
     builder.add_node("clarify_ask", _clarify_ask_node(deps))
     builder.add_node("plan", _plan_node(deps))
@@ -620,7 +678,12 @@ def build_analysis_graph(
     builder.add_node("finalize", _finalize_node(deps))
     builder.add_node("failed", _failed_node(deps))
 
-    builder.add_edge(START, "clarify_check")
+    builder.add_edge(START, "refusal_check")
+    builder.add_conditional_edges(
+        "refusal_check",
+        _route_after_refusal,
+        {"refused": END, "clarify_check": "clarify_check"},
+    )
     builder.add_conditional_edges(
         "clarify_check",
         _route_after_check,
@@ -717,6 +780,8 @@ def initial_state(question: str) -> AnalysisState:
         "steps": [],
         "references": [],
         "failed": False,
+        "refused": False,
+        "refusal": None,
         "needs_clarification": False,
         "pending_requests": [],
         "clarify_index": 0,
@@ -729,8 +794,8 @@ def run_analysis_graph(
     *,
     deps: AnalysisDeps,
     memory: ConversationMemory | None = None,
-) -> Answer | Clarification:
-    """单轮执行图（不跨轮恢复）；命中澄清时返回 Clarification。"""
+) -> Answer | Clarification | Refusal:
+    """单轮执行图（不跨轮恢复）；命中拒答/澄清时直接返回对应结果。"""
     if not question.strip():
         raise ValueError("问题不能为空")
     checkpointer = default_checkpointer()
@@ -749,10 +814,15 @@ def run_analysis_graph(
                 deps, state, status="not_run", question=question.strip()
             ),
         )
+    if state.get("refused"):
+        refusal = state.get("refusal")
+        if not isinstance(refusal, Refusal):
+            raise RuntimeError("拒答状态缺少结果")
+        return refusal
     if state.get("failed"):
         raise repair_failed_from_state(question.strip(), state)
     answer = state.get("answer")
-    if answer is None:
+    if not isinstance(answer, Answer):
         raise RuntimeError("分析图未产出结果")
     return answer
 

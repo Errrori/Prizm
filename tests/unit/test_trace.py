@@ -65,4 +65,5 @@ def test_labels_fall_back_to_code() -> None:
     assert anomaly_label("missing_values") == "缺失值"
     assert policy_label("ambiguous_question") == "问题关注点"
     assert policy_label("unknown_code") == "unknown_code"
+    assert execution_label("refused") == "已拒答（未执行）"
     assert execution_label("unknown_status") == "unknown_status"

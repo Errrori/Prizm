@@ -12,10 +12,15 @@ from typing import Any
 
 import chainlit as cl
 
-from prizm.agent.orchestrator import Answer, Clarification, DictionaryAnswer
+from prizm.agent.orchestrator import (
+    Answer,
+    Clarification,
+    DictionaryAnswer,
+    Refusal,
+)
 from prizm.agent.progress import ProgressEvent
 
-TurnResult = Answer | Clarification | DictionaryAnswer
+TurnResult = Answer | Clarification | DictionaryAnswer | Refusal
 
 
 async def run_streamed(

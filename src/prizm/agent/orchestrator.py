@@ -7,14 +7,20 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 import pandas as pd
 from langgraph.types import Command, StateSnapshot
 
-from prizm.agent.clarify import ClarificationOption, ClarificationRequest, ClarifyGate
+from prizm.agent.clarify import (
+    ClarificationOption,
+    ClarificationRequest,
+    ClarifyGate,
+    clarification_request_from_dict,
+    clarification_request_to_dict,
+)
 from prizm.agent.composer import ConclusionComposer
 from prizm.agent.graph import (
     AnalysisDeps,
@@ -63,6 +69,8 @@ class Orchestrator:
         dictionary_qa: DictionaryQA | None = None,
         conclusion_composer: ConclusionComposer | None = None,
         refusal_gate: RefusalGate | None = None,
+        session_id: str | None = None,
+        checkpointer: Any | None = None,
     ) -> None:
         self._frame = connector.load()
         self._engine = engine
@@ -84,7 +92,8 @@ class Orchestrator:
         self._last_trace: Trace | None = None
         self._thread_id: str | None = None
         self._turn_seq = 0
-        self._instance_id = uuid.uuid4().hex
+        self._session_id = (session_id or "").strip() or uuid.uuid4().hex
+        self._instance_id = self._session_id
 
         max_attempts = repairer.max_attempts if repairer is not None else MAX_REPAIR_ATTEMPTS
         self._deps = AnalysisDeps(
@@ -102,7 +111,7 @@ class Orchestrator:
             memory=self._memory,
             max_attempts=max_attempts,
         )
-        self._checkpointer = default_checkpointer()
+        self._checkpointer = checkpointer or default_checkpointer()
         self._graph = build_analysis_graph(self._deps, checkpointer=self._checkpointer)
 
     @property
@@ -136,6 +145,101 @@ class Orchestrator:
             remaining=self._pending.remaining,
             trace=self._last_trace,
         )
+
+    @property
+    def session_id(self) -> str:
+        return self._session_id
+
+    @property
+    def thread_id(self) -> str | None:
+        return self._thread_id
+
+    @property
+    def turn_seq(self) -> int:
+        return self._turn_seq
+
+    def snapshot(self) -> dict[str, Any]:
+        """导出跨重启恢复所需的会话状态（不含 DataFrame）。"""
+        pending: dict[str, Any] | None = None
+        if self._pending is not None:
+            pending = {
+                "question": self._pending.question,
+                "request": clarification_request_to_dict(self._pending.request),
+                "remaining": self._pending.remaining,
+                "thread_id": self._thread_id,
+            }
+        return {
+            "session_id": self._session_id,
+            "instance_id": self._instance_id,
+            "turn_seq": self._turn_seq,
+            "thread_id": self._thread_id,
+            "memory": self._memory.snapshot(),
+            "policies": self._clarify_gate.confirmed,
+            "policy_questions": self._clarify_gate.confirmed_questions,
+            "last_question": self._clarify_gate.last_question,
+            "pending": pending,
+        }
+
+    def restore(self, snapshot: Mapping[str, Any]) -> None:
+        """从持久化快照恢复多轮记忆、口径与未完成澄清。"""
+        session_id = snapshot.get("instance_id") or snapshot.get("session_id")
+        if isinstance(session_id, str) and session_id.strip():
+            self._session_id = session_id.strip()
+            self._instance_id = self._session_id
+
+        turn_seq = snapshot.get("turn_seq")
+        if isinstance(turn_seq, int) and not isinstance(turn_seq, bool) and turn_seq >= 0:
+            self._turn_seq = turn_seq
+
+        memory = snapshot.get("memory")
+        if isinstance(memory, Sequence) and not isinstance(memory, (str, bytes)):
+            self._memory.restore(
+                [item for item in memory if isinstance(item, Mapping)]
+            )
+
+        policies = snapshot.get("policies")
+        questions = snapshot.get("policy_questions")
+        last_question = snapshot.get("last_question")
+        self._clarify_gate.restore(
+            {
+                "confirmed": policies if isinstance(policies, Mapping) else {},
+                "questions": questions if isinstance(questions, Mapping) else {},
+                "last_question": (
+                    last_question if isinstance(last_question, str) else ""
+                ),
+            }
+        )
+
+        thread_id = snapshot.get("thread_id")
+        self._thread_id = thread_id if isinstance(thread_id, str) else None
+        pending = snapshot.get("pending")
+        if pending is None:
+            self._pending = None
+            return
+        if not isinstance(pending, Mapping):
+            raise ValueError("待澄清快照格式无效")
+        request_data = pending.get("request")
+        if not isinstance(request_data, Mapping):
+            raise ValueError("待澄清快照缺少 request")
+        request = clarification_request_from_dict(request_data)
+        question = pending.get("question")
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("待澄清快照缺少问题")
+        remaining = pending.get("remaining")
+        self._pending = _Pending(
+            question=question.strip(),
+            request=request,
+            remaining=(
+                remaining
+                if isinstance(remaining, int) and not isinstance(remaining, bool)
+                else 0
+            ),
+        )
+        pending_thread = pending.get("thread_id")
+        if isinstance(pending_thread, str) and pending_thread:
+            self._thread_id = pending_thread
+        elif self._thread_id is None:
+            self._thread_id = f"{self._instance_id}:{self._turn_seq}"
 
     def ask(
         self,

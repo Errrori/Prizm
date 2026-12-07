@@ -271,6 +271,7 @@
 - 涉及文件：src/prizm/agent/graph.py, src/prizm/agent/repair.py, src/prizm/agent/orchestrator.py, eval/run_eval.py
 - 登记日期：2026-11-24
 - 还清记录：（未还清，仅记录）2026-11-25 任务 14-1：LangGraph 主链路全量 150 题复跑，一次 98.0%（147/150）/自修复后 99.3%（149/150）、异常 100%、澄清 100%，与切换前一致；重试去重与持久化 checkpointer 仍未做。
+- 追加记录：2026-12-07 任务 17-1：checkpointer 已改为 `SqliteSaver` 并持久化会话与消息；图内重试与 `Repairer` 重复仍未处理，故本条保持未还。
 
 ### DEBT-030 异常相关性语义判定仍未结合真实 SQL
 - 状态：未还
@@ -288,6 +289,42 @@
 - 触发条件：接入真实用户前，或出现拒答误拒/漏拒、需要对外报告拒答指标时。
 - 涉及文件：src/prizm/agent/refusal.py, tests/unit/test_refusal.py
 - 登记日期：2026-12-05
+- 还清记录：—
+
+### DEBT-032 历史会话回放不恢复图表与透明面板
+- 状态：未还
+- 现状：`messages` 表只保存渲染后的 Markdown（含结论/SQL/结果表），不保存图表 PNG 与透明面板 trace；恢复会话时回放文本消息，图表和步骤面板不会重现。
+- 为什么简化：用户本轮明确要求历史回放不要图表 PNG 和透明面板，避免会话库存大块二进制与重复步骤数据。
+- 触发条件：需要对外演示完整聊天回放，或用户反馈历史答案缺少图表/步骤时。
+- 涉及文件：app/main.py, src/prizm/session/store.py
+- 登记日期：2026-12-07
+- 还清记录：—
+
+### DEBT-033 会话恢复列表未按用户隔离
+- 状态：未还
+- 现状：`on_chat_start` 直接列出全局最近 5 个会话供恢复，未绑定登录用户或浏览器身份；同实例的其他用户可以看到并可恢复这些会话。
+- 为什么简化：MVP 无登录/多用户能力，当前按单用户 demo 处理，用户确认可接受。
+- 触发条件：接入登录、多用户或对外部署前。
+- 涉及文件：app/main.py, src/prizm/session/store.py
+- 登记日期：2026-12-07
+- 还清记录：—
+
+### DEBT-034 会话库明文存储问题、SQL 与结果预览
+- 状态：未还
+- 现状：`sessions.sqlite3` / `checkpoints.sqlite3` 明文保存用户问题、生成 SQL、结果摘要与预览，未做加密或访问控制。
+- 为什么简化：当前为单机 demo，持久化优先解决重启丢失；未引入密钥管理或加密依赖。
+- 触发条件：接入真实用户敏感数据，或部署到共享主机/多租户环境前。
+- 涉及文件：src/prizm/session/store.py, src/prizm/agent/graph.py
+- 登记日期：2026-12-07
+- 还清记录：—
+
+### DEBT-035 会话 TTL 不清理 LangGraph checkpoint
+- 状态：未还
+- 现状：`SessionStore.prune` 只删除过期 `sessions` 与 `messages`，`checkpoints.sqlite3` 中的旧 thread/checkpoint 不会随会话过期删除，长期运行会持续增长。
+- 为什么简化：先保证重启恢复可用，未引入 checkpoint 按 thread 清理与数据库压缩逻辑。
+- 触发条件：长期在线运行、磁盘占用明显增长，或对外部署前。
+- 涉及文件：app/main.py, src/prizm/agent/graph.py, src/prizm/session/store.py
+- 登记日期：2026-12-07
 - 还清记录：—
 
 

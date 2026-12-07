@@ -63,11 +63,13 @@ class UsageLedger(Protocol):
 class SessionTurnCounter:
     """单会话提问次数计数；limit 为 0 表示不限制。"""
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, *, used: int = 0) -> None:
         if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
             raise ValueError("limit 必须是非负整数")
+        if not isinstance(used, int) or isinstance(used, bool) or used < 0:
+            raise ValueError("used 必须是非负整数")
         self._limit = limit
-        self._used = 0
+        self._used = used
 
     @property
     def limit(self) -> int:

@@ -168,6 +168,61 @@ class ClarificationRequest:
             raise ValueError("澄清请求必须包含至少一个选项")
 
 
+def clarification_request_to_dict(request: ClarificationRequest) -> dict[str, object]:
+    return {
+        "code": request.code,
+        "reason": request.reason,
+        "question": request.question,
+        "column": request.column,
+        "options": [
+            {
+                "value": option.value,
+                "label": option.label,
+                "description": option.description,
+            }
+            for option in request.options
+        ],
+    }
+
+
+def clarification_request_from_dict(data: Mapping[str, object]) -> ClarificationRequest:
+    raw_options = data.get("options")
+    options: list[ClarificationOption] = []
+    if isinstance(raw_options, Sequence) and not isinstance(raw_options, (str, bytes)):
+        for raw in raw_options:
+            if not isinstance(raw, Mapping):
+                continue
+            value = raw.get("value")
+            label = raw.get("label")
+            if not isinstance(value, str) or not isinstance(label, str):
+                continue
+            description = raw.get("description")
+            options.append(
+                ClarificationOption(
+                    value=value,
+                    label=label,
+                    description=description if isinstance(description, str) else "",
+                )
+            )
+    if not options:
+        raise ValueError("澄清请求缺少有效选项")
+    code = data.get("code")
+    reason = data.get("reason")
+    question = data.get("question")
+    if not isinstance(code, str) or not code.strip():
+        raise ValueError("澄清请求缺少 code")
+    if not isinstance(reason, str) or not isinstance(question, str):
+        raise ValueError("澄清请求缺少 reason 或 question")
+    column = data.get("column")
+    return ClarificationRequest(
+        code=code,
+        reason=reason,
+        question=question,
+        options=tuple(options),
+        column=column if isinstance(column, str) and column.strip() else None,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ClarifyDecision:
     requests: tuple[ClarificationRequest, ...] = ()
@@ -242,6 +297,39 @@ class ClarifyGate:
     @property
     def confirmed(self) -> dict[str, str]:
         return dict(self._confirmed)
+
+    @property
+    def confirmed_questions(self) -> dict[str, str]:
+        return dict(self._confirmed_questions)
+
+    @property
+    def last_question(self) -> str:
+        return self._last_question
+
+    def snapshot(self) -> dict[str, object]:
+        """导出已确认口径，供会话持久化。"""
+        return {
+            "confirmed": dict(self._confirmed),
+            "questions": dict(self._confirmed_questions),
+            "last_question": self._last_question,
+        }
+
+    def restore(self, snapshot: Mapping[str, object]) -> None:
+        """从持久化快照恢复已确认口径。"""
+        confirmed = snapshot.get("confirmed")
+        questions = snapshot.get("questions")
+        self._confirmed = (
+            {str(key): str(value) for key, value in confirmed.items()}
+            if isinstance(confirmed, Mapping)
+            else {}
+        )
+        self._confirmed_questions = (
+            {str(key): str(value) for key, value in questions.items()}
+            if isinstance(questions, Mapping)
+            else {}
+        )
+        last_question = snapshot.get("last_question")
+        self._last_question = last_question if isinstance(last_question, str) else ""
 
     def policy_summary(self) -> dict[str, str]:
         """已确认口径的可读摘要，供 planner prompt 注入。"""

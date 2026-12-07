@@ -50,6 +50,19 @@ class Settings(BaseSettings):
         default=".data/usage.sqlite3",
         validation_alias="PRIZM_USAGE_LEDGER_PATH",
     )
+    session_db_path: str = Field(
+        default=".data/sessions.sqlite3",
+        validation_alias="PRIZM_SESSION_DB_PATH",
+    )
+    checkpoint_db_path: str = Field(
+        default=".data/checkpoints.sqlite3",
+        validation_alias="PRIZM_CHECKPOINT_DB_PATH",
+    )
+    session_ttl_days: int = Field(
+        default=15,
+        ge=0,
+        validation_alias="PRIZM_SESSION_TTL_DAYS",
+    )
 
     openai_api_key: str | None = Field(default=None, validation_alias="OPENAI_API_KEY")
     dashscope_api_key: str | None = Field(default=None, validation_alias="DASHSCOPE_API_KEY")

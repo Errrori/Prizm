@@ -10,39 +10,37 @@
 ---
 
 ## 当前阶段
-MVP、150 题评测集、流式反馈、真实模型全量复跑、答案一致性提优与 LangGraph 主链路均已完成；
-P0 拒答门禁已接入主链路，397 项单测全绿，等待真实模型冒烟。
+MVP、150 题评测集、流式反馈、真实模型全量复跑、LangGraph 主链路、P0 拒答门禁、
+会话持久化（数据集/多轮记忆/待澄清/历史消息）均已完成；404 项单测全绿。
 
 ## 已完成
 - 任务 0-1/0-2：项目骨架、评测 JSONL/指标、10 题最小评测集
 - 任务 1-1/1-2：配置 + CSV connector + DuckDB 只读引擎；LLM adapter + planner + orchestrator
 - 任务 1-3/1-4：Chainlit 上传→提问→SQL/结果；按 provider 取 key、显式 api_base
 - 任务 2-0/2-1/2-2：额度台账、P0 profiler、澄清门禁（异常场景召回 100%）
-- 任务 3-1/3-2：P1 自修复（总尝试 ≤3）、评测执行入口
-- 任务 4-1：多轮上下文，数据集只加载一次并注入历史摘要
+- 任务 3-1/3-2/4-1：P1 自修复（总尝试 ≤3）、评测执行入口、多轮上下文与历史摘要
 - 任务 5-1/5-2：RAG 数据字典 + 50 条术语评测（引用溯源 50/50）
 - 任务 6-1：P2 透明面板：Trace/TraceStep/ProfileReference、Chainlit 嵌套 Step + 侧栏面板
-- 任务 7-1：Excel(.xlsx) / SQLite connector + 上传端多 sheet/多表选择
-- 任务 8-1：结构化 chart spec + matplotlib PNG + LLM 结论（模板兜底）
-- 任务 9-1：真实模型评测 70% 一次成功 / 90% 自修复后；SQLite 额度台账；README + Dockerfile
-- 任务 10-1：评测集扩至 150 题，多轮会话串接，异常检出率指标接通
-- 任务 11-1/11-2：流式过程反馈；真实模型 150 题复跑（一次 83.3%、自修复后 86.0%）
-- 任务 12-1：失败归因与答案一致性提优；全量 150 题一次 98.0%、自修复后 99.3%
-- 任务 13-1：LangChain/LangGraph 接入主链路（interrupt/resume、checkpointer、custom stream）
-- 任务 14-1：LangGraph 全量 150 题复跑，指标与切换前一致
+- 任务 7-1/8-1：Excel(.xlsx)/SQLite connector、多 sheet/多表选择；结构化 chart spec + PNG + LLM 结论
+- 任务 9-1/10-1：真实模型评测、SQLite 额度台账、README/Dockerfile；评测集扩至 150 题并接通异常检出率
+- 任务 11-1/11-2/14-1：流式过程反馈；真实模型 150 题复跑；LangGraph 主链路全量复跑指标一致
+- 任务 12-1/13-1：失败归因与答案一致性提优（一次 98.0%）；LangChain/LangGraph 接入主链路
 - 任务 15-1：澄清异常相关性升级（LLMRelevanceJudge，失败只收窄不放大）；DEBT-009 还清
-- 任务 16-1：P0 拒答机制——四类拒答、确定性 precheck + LLMScopeJudge 失败放行、图节点 refusal_check、字典无命中转拒答、UI/eval 分支与 trace refused；397 项单测全绿
+- 任务 16-1：P0 拒答机制——四类拒答、确定性 precheck + LLMScopeJudge 失败放行、图节点 refusal_check、字典无命中转拒答、UI/eval 分支与 trace refused
+- 任务 17-1：会话持久化——SQLite sessions/messages 表、SqliteSaver checkpointer、启动恢复最近 5 个会话、回放历史消息、恢复未完成澄清
 
 ## 进行中
 - 无
 
 ## 下一步
-- 还 DEBT-029：合并图内重试与 Repairer 重复、换持久化 checkpointer
+- 还 DEBT-029：合并图内重试与 Repairer 重复
 - 还 DEBT-030：异常相关性结合真实 SQL 引用列
 - 还 DEBT-031：补拒答独立评测集或更确定性的缺数据/范围规则
+- 按需处理 DEBT-032/033/034/035：历史图表/面板回放、恢复列表用户隔离、会话库加密、checkpoint 清理
 
 ## 阻塞与风险
-- 非阻塞：DEBT-029 图内重试与 Repairer 重复、checkpointer 进程内 pickle
+- 非阻塞：DEBT-029 图内重试与 Repairer 重复；checkpointer 持久化已落地
+- 非阻塞：DEBT-032 历史消息不恢复图表与透明面板；DEBT-033 恢复列表无用户隔离；DEBT-034 会话库明文；DEBT-035 checkpoint 不随 TTL 清理
 - 非阻塞：ord-021 偶发差值只返回单边值（DEBT-026）
 - 非阻塞：DEBT-031 拒答语义判定失败放行、无独立拒答评测集
 - 非阻塞：DEBT-023 LLM 结论未纳入评测；DEBT-022 图表 50 点上限、无多序列
@@ -54,7 +52,8 @@ P0 拒答门禁已接入主链路，397 项单测全绿，等待真实模型冒�
 ## 关键入口
 - 需求：docs/requirements.md ｜ 架构：docs/architecture.md
 - 技术债：docs/debts.md ｜ 待办：docs/backlog.md
-- 测试：`uv run pytest`（本机 `.venv\Scripts\python.exe -m pytest`，当前 397 项）｜ 启动：`uv run chainlit run app/main.py`
+- 测试：`uv run pytest`（本机 `.venv\Scripts\python.exe -m pytest`，当前 404 项）｜ 启动：`uv run chainlit run app/main.py`
 - 容器：`docker build -t prizm .` 后 `docker run --rm -p 8000:8000 --env-file .env -v prizm-data:/data prizm`
+- 会话持久化：`PRIZM_SESSION_DB_PATH`（默认 `.data/sessions.sqlite3`）、`PRIZM_CHECKPOINT_DB_PATH`（默认 `.data/checkpoints.sqlite3`）、`PRIZM_SESSION_TTL_DAYS`（默认 15）
 - 评测：`uv run python -m eval.build_tasks`、`-m eval.run_eval --execute`、`-m eval.run_clarify`、`-m eval.run_rag`
 - 失败归因：`python -m eval.run_eval --execute --ids "id1,id2" --diagnostics eval/outcomes/diag.jsonl`

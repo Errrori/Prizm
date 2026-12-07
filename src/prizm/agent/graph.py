@@ -9,6 +9,7 @@ from __future__ import annotations
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, TypedDict
 
 import duckdb
@@ -114,15 +115,30 @@ _CHECKPOINT_TYPES = (
 )
 
 
-# DEBT-029: 图内重试与 Repairer 逻辑重复; checkpointer 为进程内 pickle 兜底。
+# DEBT-029: 图内重试与 Repairer 逻辑重复; checkpointer 计划改为可持久化。
+def _checkpoint_serde() -> JsonPlusSerializer:
+    return JsonPlusSerializer(
+        pickle_fallback=True,
+        allowed_msgpack_modules=_CHECKPOINT_TYPES,
+    )
+
+
 def default_checkpointer() -> MemorySaver:
     """带 pickle 兜底的进程内 checkpointer：允许暂停时保存 DataFrame 等对象。"""
-    return MemorySaver(
-        serde=JsonPlusSerializer(
-            pickle_fallback=True,
-            allowed_msgpack_modules=_CHECKPOINT_TYPES,
-        )
-    )
+    return MemorySaver(serde=_checkpoint_serde())
+
+
+def build_sqlite_checkpointer(db_path: str | Path) -> Any:
+    """跨进程重启的 SQLite checkpointer；同一路径可被多个 Orchestrator 共享。"""
+    # DEBT-034: checkpoint 以 pickle/明文落 SQLite, 未加密。
+    import sqlite3
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=30, check_same_thread=False)
+    return SqliteSaver(conn, serde=_checkpoint_serde())
 
 
 def _stream_writer() -> Any | None:
@@ -832,6 +848,7 @@ __all__ = [
     "AnalysisState",
     "build_analysis_graph",
     "build_failed_trace",
+    "build_sqlite_checkpointer",
     "build_trace_from_state",
     "default_checkpointer",
     "initial_state",

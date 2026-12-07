@@ -6,12 +6,14 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
+
+from pydantic import BaseModel, ConfigDict, StrictBool
 
 from prizm.llm.adapter import LLMAdapter, LLMError, Message
+from prizm.llm.parsing import extract_json_object, validate_payload
 from prizm.profiling.models import Anomaly, ProfileReport
 
 AMBIGUOUS_QUESTION = "ambiguous_question"
@@ -252,6 +254,25 @@ class RelevanceParseError(ValueError):
     """LLM 的异常相关性判定输出无法解析。"""
 
 
+class AmbiguityPayload(BaseModel):
+    """模型模糊判定输出的结构；options 容忍任意形态，交给 ``_parse_options`` 兜底。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    ambiguous: StrictBool
+    reason: str | None = None
+    question: str | None = None
+    options: Any = None
+
+
+class RelevancePayload(BaseModel):
+    """模型相关性判定输出的结构；未知 code 由调用方再过滤。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    relevant: list[str]
+
+
 @dataclass
 class LLMAmbiguityJudge:
     """用 LLM 判断问题是否模糊；解析失败由调用方回退到启发式。"""
@@ -439,27 +460,20 @@ def parse_ambiguity_response(
     *,
     question: str,
 ) -> ClarificationRequest | None:
-    raw = text.strip()
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start == -1 or end < start:
-        raise AmbiguityParseError("澄清判定未返回 JSON 对象")
-    try:
-        payload = json.loads(raw[start : end + 1])
-    except json.JSONDecodeError as exc:
-        raise AmbiguityParseError(f"澄清判定 JSON 解析失败: {exc.msg}") from exc
-    if not isinstance(payload, dict):
-        raise AmbiguityParseError("澄清判定必须是 JSON 对象")
-
-    ambiguous = payload.get("ambiguous")
-    if not isinstance(ambiguous, bool):
-        raise AmbiguityParseError("ambiguous 必须是布尔值")
-    if not ambiguous:
+    payload = extract_json_object(
+        text,
+        error_type=AmbiguityParseError,
+        missing_message="澄清判定未返回 JSON 对象",
+        invalid_message="澄清判定 JSON 解析失败",
+        not_object_message="澄清判定必须是 JSON 对象",
+    )
+    model = validate_payload(payload, AmbiguityPayload, error_type=AmbiguityParseError)
+    if not model.ambiguous:
         return None
 
-    reason = payload.get("reason")
-    ask = payload.get("question")
-    options = _parse_options(payload.get("options"))
+    reason = model.reason
+    ask = model.question
+    options = _parse_options(model.options)
     return ClarificationRequest(
         code=AMBIGUOUS_QUESTION,
         reason=reason.strip() if isinstance(reason, str) and reason.strip() else "问题存在多种解读",
@@ -524,25 +538,16 @@ def parse_relevance_response(
     *,
     valid_codes: Iterable[str],
 ) -> frozenset[str]:
-    raw = text.strip()
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start == -1 or end < start:
-        raise RelevanceParseError("相关性判定未返回 JSON 对象")
-    try:
-        payload = json.loads(raw[start : end + 1])
-    except json.JSONDecodeError as exc:
-        raise RelevanceParseError(f"相关性判定 JSON 解析失败: {exc.msg}") from exc
-    if not isinstance(payload, dict):
-        raise RelevanceParseError("相关性判定必须是 JSON 对象")
-
-    relevant = payload.get("relevant")
-    if not isinstance(relevant, list) or not all(
-        isinstance(item, str) for item in relevant
-    ):
-        raise RelevanceParseError("relevant 必须是字符串数组")
+    payload = extract_json_object(
+        text,
+        error_type=RelevanceParseError,
+        missing_message="相关性判定未返回 JSON 对象",
+        invalid_message="相关性判定 JSON 解析失败",
+        not_object_message="相关性判定必须是 JSON 对象",
+    )
+    model = validate_payload(payload, RelevancePayload, error_type=RelevanceParseError)
     allowed = set(valid_codes)
-    return frozenset(item for item in relevant if item in allowed)
+    return frozenset(item for item in model.relevant if item in allowed)
 
 
 def _looks_ambiguous(question: str) -> bool:

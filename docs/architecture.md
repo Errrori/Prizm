@@ -40,7 +40,7 @@
 | 测试/评测 | pytest（单测/集成）+ 独立 `eval/`（统计性，默认不进 CI） | 见第 6 节 |
 | 容器 | Dockerfile（非 root、`/data` 持久化、支持只读根文件系统；仅 LLM 需出网） | 兼作运行隔离；见 ADR-0008 |
 
-评估后选用 LangChain 优化：`llm/langchain_adapter.py` 用 `ChatLiteLLM` 实现同一个 `LLMAdapter` 协议；分析链路由 `agent/graph.py` 的 LangGraph `StateGraph` 编排（澄清走 `interrupt`/`Command(resume)`，`SqliteSaver` checkpointer 持久化状态，进度走 `stream_mode="custom"`），`Orchestrator` 只保留数据字典路由与对外 API，见 ADR-0009/ADR-0010。
+评估后选用 LangChain 优化：`llm/langchain_adapter.py` 用 `ChatLiteLLM` 实现同一个 `LLMAdapter` 协议；分析链路由 `agent/graph.py` 的 LangGraph `StateGraph` 编排（澄清走 `interrupt`/`Command(resume)`，`SqliteSaver` checkpointer 持久化状态，进度走 `stream_mode="custom"`），`Orchestrator` 只保留数据字典路由与对外 API，见 ADR-0009/ADR-0010。模型结构化输出统一走 `llm/parsing.py`（JsonOutputParser 抽取 + Pydantic 校验），见 ADR-0013。
 
 会话持久化：`prizm/session/store.py` 用 stdlib SQLite 保存会话元数据、多轮状态与历史消息，LangGraph checkpointer 改为 `SqliteSaver`；默认路径 `.data/sessions.sqlite3` / `.data/checkpoints.sqlite3`，见 ADR-0012。
 
@@ -172,6 +172,13 @@ flowchart TD
 - **代价**：会话库明文保存问题/SQL/结果预览（见 DEBT-034）；恢复列表对同实例所有用户可见（见 DEBT-033）；历史消息不恢复图表 PNG 与透明面板（见 DEBT-032）；checkpoint 不随 TTL 清理（见 DEBT-035）；图内重试与 `Repairer` 重复仍在（DEBT-029）。
 - **重估条件**：多用户/多租户部署、需要完整聊天侧栏，或恢复数据涉及敏感信息前。
 
+### ADR-0013 模型结构化输出：JsonOutputParser + Pydantic（保留 LLMAdapter）
+- **决策**：新增 `llm/parsing.py`，用 LangChain `JsonOutputParser` 抽取模型输出里的 JSON（先做花括号切片以兼容代码块与前后说明文），再用 Pydantic 校验结构；`planner`/`clarify`/`refusal` 的 4 个 parse 函数改为复用该 helper，返回的 dataclass、prompt 文本与 `LLMAdapter` 协议均不变。
+- **理由**：消除 4 处重复的“找花括号 + json.loads”样板，统一结构校验与错误映射；不引入 `with_structured_output`/function calling，避免多 provider 支持差异；`langchain-core` 与 `pydantic` 已是依赖，不新增依赖。
+- **被否**：① `with_structured_output`/tool calling——ChatLiteLLM 对多 provider 支持不一，且会改调用方式；② 全面 PromptTemplate 化——对 150 题评测回归面大，收益仅为可维护性。
+- **代价**：`JsonOutputParser` 基于宽松解析，极端畸形 JSON 可能被接受；业务层仍保留各模块语义校验（SQL 非空、拒答 category 合法、未知 code 过滤）。
+- **重估条件**：需要更强约束或 provider 统一支持结构化输出、或要做 PromptTemplate 化时，再评估 `with_structured_output` 与模板迁移。
+
 ## 6. 不变量（不可违背）
 
 - **密钥**：仅来自环境变量，只存内存；不落盘、不打日志、不进仓库。
@@ -212,6 +219,7 @@ Prizm/
 │  ├─ config.py              # pydantic-settings
 │  ├─ llm/adapter.py         # litellm 封装（stream / retry / 额度）
 │  ├─ llm/langchain_adapter.py# ChatLiteLLM → 同一 LLMAdapter 协议
+│  ├─ llm/parsing.py         # JsonOutputParser 抽取 + Pydantic 校验
 │  ├─ datasource/            # base / csv / excel / sqlite connector
 │  ├─ engine/duckdb_engine.py# SQL 执行 + 限额
 │  ├─ profiling/             # profiler / checks / models
@@ -252,6 +260,7 @@ Prizm/
 - 入口 `app/main.py`：Chainlit 上传 CSV / Excel(.xlsx) / SQLite（可选同时上传 .md/.txt 数据说明）→ 注册 DuckDB → 生成并展示体检报告与数据字典 → 提问；Excel 多工作表或 SQLite 多表时用动作消息让用户选一个；术语问题走 RAG 展示带出处的字典片段，分析问题展示结论 + 图表（`cl.Image`）+ SQL + 结果；真实模型模式挂载 `ConclusionComposer`，并同时用 `LLMAmbiguityJudge` / `LLMRelevanceJudge` 做澄清判定，mock 模式用模板结论与纯启发式门禁；用量台账按 `PRIZM_USAGE_LEDGER_PATH` 落 SQLite；`app/streaming.py` 的 `run_streamed` 把同步编排放到 `asyncio.to_thread` 运行，`progress` 事件经 `asyncio.Queue` 桥接：`step_start` 创建“进行中”的嵌套 `cl.Step`、`step` 按名称更新同一个步骤、结论用 `cl.Message.stream_token` 逐字输出并在结束后按权威文本校正（回退模板时亦一致），并用侧栏 `cl.Text` 展示透明面板（执行状态、生成 SQL、引用体检结论、已确认口径、图表/结论/尝试/修复记录）；`RepairFailed` 时展示最终错误与失败面板；mock 模式返回 `SELECT * FROM "<view>" LIMIT 5`；启动时从 `SessionStore` 列出最近 5 个会话供恢复，恢复后重建 connector/Orchestrator/数据字典、回放历史消息并继续未完成澄清，每轮问答写入用户/助手消息与会话状态。
 - 交付：`Dockerfile` 基于 `python:3.11-slim` + `uv.lock`，安装 Noto CJK 字体，非 root（uid 10001）、`/data` 持久化、`CHAINLIT_APP_ROOT=/data`，支持只读根文件系统；`README.md` 含架构图、快速开始、安全说明与最小评测结果。
 - `prizm.llm.langchain_adapter`：`LangChainLLMAdapter(chat, *, ledger=None, daily_token_budget=None)` 实现 `LLMAdapter`（`complete` / `stream`），把 dict 消息转 LangChain 消息、从 `usage_metadata` 取 token、按额度台账记账；`build_langchain_llm(settings, *, chat=None, response=None, ledger=None, daily_token_budget=None)` 在 mock 模式返回 `MockLLM`，支持注入 `chat` 单测，真实模式惰性导入 `ChatLiteLLM`。类型/文本提取辅助：`extract_usage`、`extract_text`。
+- `prizm.llm.parsing`：`extract_json_object(text, *, error_type, missing_message, invalid_message, not_object_message) -> dict` 用 LangChain `JsonOutputParser` 抽取 JSON（先做花括号切片以兼容代码块与前后说明文），`validate_payload(payload, model, *, error_type)` 用 Pydantic 校验结构并把 `ValidationError` 映射到各模块解析异常；`planner`/`clarify`/`refusal` 的模型输出解析统一复用这两个 helper，返回的 dataclass 与 prompt 不变。
 - `prizm.agent.graph`：`AnalysisState`（TypedDict）、`AnalysisDeps(planner, engine, frame, view_name, *, profile_summary, composer, clarify_gate, profile, memory, progress, streaming, max_attempts, conversation_summary, confirmed_policies)`、`build_analysis_graph(deps, *, memory=None, checkpointer=None)` 返回编译后的 `StateGraph`、`run_analysis_graph(question, *, deps, memory=None) -> Answer | Clarification`、`default_checkpointer()`（`MemorySaver` + pickle 兜底）、`build_sqlite_checkpointer(db_path)`（`SqliteSaver`，默认 pickle 兜底，供 app 跨重启恢复）、`initial_state`、`build_trace_from_state`、`build_failed_trace`、`repair_failed_from_state`。图节点：`refusal_check`（拒答门禁，命中直接结束）→ `clarify_check`（门禁判定并记录待澄清项）→ `clarify_ask`（`interrupt` 暂停，`Command(resume=...)` 恢复后逐项 `confirm`）→ plan → execute（首次成功时补写 `SQL 规划`/`自修复`/`执行` trace）→（失败且未达 `max_attempts` 走条件边回 plan）→ chart（失败只记 trace）→ conclude（composer 缺失或回退走模板；有 `progress` 或 `streaming` 时逐 token 发 `conclusion_token`）→ finalize（构造 `Answer`/`Trace` 并追加 memory `Turn`）。有进度回调时由 `Orchestrator` 用 `graph.stream(stream_mode="custom")` 转发 `ProgressEvent`，否则 `invoke`；耗尽重试由调用方抛 `RepairFailed`。
 - `prizm.agent.results`：`Answer`、`Clarification`、`format_result_table`；从 `orchestrator` 拆出以避免与 `graph` 循环依赖，`orchestrator` 继续 re-export 保持旧导入路径可用。
 - `prizm.session.store`：`SessionRecord(id, dataset_path, dataset_name, dataset_kind, source_label, *, sheet_name, table_name, doc_path, doc_name, turn_count, memory, policies, policy_questions, last_question, pending, checkpoint_thread_id, instance_id, turn_seq)`、`SessionMessage(id, session_id, seq, role, kind, content, created_at)`、`SessionStore(path)`（SQLite，线程安全）：`create_session / get_session / list_recent(limit, ttl_days) / save_state / append_message / load_messages / touch / delete_session / prune`。只存摘要、SQL 与渲染后的消息文本，不存全量 DataFrame。

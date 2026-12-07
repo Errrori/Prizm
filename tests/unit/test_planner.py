@@ -140,6 +140,12 @@ def test_parse_plan_accepts_fenced_json() -> None:
     assert plan.chart is None
 
 
+def test_parse_plan_accepts_surrounding_prose() -> None:
+    plan = parse_plan('结果：{"sql": "SELECT 1", "chart": null} 完毕')
+
+    assert plan.sql == "SELECT 1"
+
+
 def test_parse_plan_accepts_chart_object() -> None:
     plan = parse_plan('{"sql": "SELECT 1", "chart": {"type": "bar"}}')
 

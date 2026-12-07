@@ -11,7 +11,7 @@
 
 ## 当前阶段
 MVP、150 题评测集、流式反馈、真实模型全量复跑、LangGraph 主链路、P0 拒答门禁、
-会话持久化（数据集/多轮记忆/待澄清/历史消息）均已完成；404 项单测全绿。
+会话持久化、LLM 结构化输出统一（JsonOutputParser + Pydantic）均已完成；411 项单测全绿。
 
 ## 已完成
 - 任务 0-1/0-2：项目骨架、评测 JSONL/指标、10 题最小评测集
@@ -28,6 +28,7 @@ MVP、150 题评测集、流式反馈、真实模型全量复跑、LangGraph 主
 - 任务 15-1：澄清异常相关性升级（LLMRelevanceJudge，失败只收窄不放大）；DEBT-009 还清
 - 任务 16-1：P0 拒答机制——四类拒答、确定性 precheck + LLMScopeJudge 失败放行、图节点 refusal_check、字典无命中转拒答、UI/eval 分支与 trace refused
 - 任务 17-1：会话持久化——SQLite sessions/messages 表、SqliteSaver checkpointer、启动恢复最近 5 个会话、回放历史消息、恢复未完成澄清
+- 任务 18-1：LLM 结构化输出统一——planner/clarify/refusal 复用 `llm/parsing`（JsonOutputParser 抽取 + Pydantic 校验），返回结构、prompt 与 LLMAdapter 协议不变
 
 ## 进行中
 - 无
@@ -52,7 +53,7 @@ MVP、150 题评测集、流式反馈、真实模型全量复跑、LangGraph 主
 ## 关键入口
 - 需求：docs/requirements.md ｜ 架构：docs/architecture.md
 - 技术债：docs/debts.md ｜ 待办：docs/backlog.md
-- 测试：`uv run pytest`（本机 `.venv\Scripts\python.exe -m pytest`，当前 404 项）｜ 启动：`uv run chainlit run app/main.py`
+- 测试：`uv run pytest`（本机 `.venv\Scripts\python.exe -m pytest`，当前 411 项）｜ 启动：`uv run chainlit run app/main.py`
 - 容器：`docker build -t prizm .` 后 `docker run --rm -p 8000:8000 --env-file .env -v prizm-data:/data prizm`
 - 会话持久化：`PRIZM_SESSION_DB_PATH`（默认 `.data/sessions.sqlite3`）、`PRIZM_CHECKPOINT_DB_PATH`（默认 `.data/checkpoints.sqlite3`）、`PRIZM_SESSION_TTL_DAYS`（默认 15）
 - 评测：`uv run python -m eval.build_tasks`、`-m eval.run_eval --execute`、`-m eval.run_clarify`、`-m eval.run_rag`

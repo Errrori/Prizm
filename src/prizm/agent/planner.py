@@ -11,9 +11,11 @@ from dataclasses import dataclass
 from typing import Any
 
 import pandas as pd
+from pydantic import BaseModel, ConfigDict
 
 from prizm.engine.duckdb_engine import quote_identifier
 from prizm.llm.adapter import LLMAdapter, Message
+from prizm.llm.parsing import extract_json_object, validate_payload
 
 # DEBT-026: 差值类问题依赖 prompt 约束, 未做确定性 SQL 结构校验。
 SYSTEM_PROMPT = """你是数据分析 SQL 规划器，只输出一个 JSON 对象，不要输出解释或 Markdown。
@@ -74,6 +76,15 @@ class Plan:
     chart: dict[str, Any] | None = None
 
 
+class PlanPayload(BaseModel):
+    """模型计划输出的结构；chart 细节仍由渲染层 ``parse_chart_spec`` 校验。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    sql: str = ""
+    chart: dict[str, Any] | None = None
+
+
 def build_mock_plan_response(view_name: str) -> str:
     """开发/演示用：不调用真实模型，返回“查看前 5 行”的合法计划。"""
     sql = f"SELECT * FROM {quote_identifier(view_name)} LIMIT 5"
@@ -120,28 +131,18 @@ def build_plan_prompt(
 
 
 def parse_plan(text: str) -> Plan:
-    raw = text.strip()
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start == -1 or end < start:
-        raise PlanParseError("LLM 未返回 JSON 对象")
-
-    try:
-        payload = json.loads(raw[start : end + 1])
-    except json.JSONDecodeError as exc:
-        raise PlanParseError(f"LLM 返回的 JSON 解析失败: {exc.msg}") from exc
-    if not isinstance(payload, dict):
-        raise PlanParseError("LLM 返回的 JSON 必须是对象")
-
-    sql = payload.get("sql")
-    if not isinstance(sql, str) or not sql.strip():
+    payload = extract_json_object(
+        text,
+        error_type=PlanParseError,
+        missing_message="LLM 未返回 JSON 对象",
+        invalid_message="LLM 返回的 JSON 解析失败",
+        not_object_message="LLM 返回的 JSON 必须是对象",
+    )
+    model = validate_payload(payload, PlanPayload, error_type=PlanParseError)
+    sql = model.sql.strip()
+    if not sql:
         raise PlanParseError("计划缺少非空 sql 字段")
-
-    chart = payload.get("chart")
-    if chart is not None and not isinstance(chart, dict):
-        raise PlanParseError("chart 必须是对象或 null")
-
-    return Plan(sql=sql.strip(), chart=chart)
+    return Plan(sql=sql, chart=model.chart)
 
 
 @dataclass

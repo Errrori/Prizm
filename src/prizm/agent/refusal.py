@@ -7,11 +7,13 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from typing import Protocol
 
+from pydantic import BaseModel, ConfigDict, StrictBool
+
 from prizm.llm.adapter import LLMAdapter, Message
+from prizm.llm.parsing import extract_json_object, validate_payload
 from prizm.profiling.models import ProfileReport
 
 OUT_OF_SCOPE = "out_of_scope"
@@ -147,6 +149,16 @@ class ScopeParseError(ValueError):
     """LLM 的拒答判定输出无法解析。"""
 
 
+class ScopePayload(BaseModel):
+    """模型范围判定输出的结构；category 在 refuse 为真时再校验合法性。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    refuse: StrictBool
+    category: str | None = None
+    reason: str | None = None
+
+
 class ScopeJudge(Protocol):
     def judge(
         self,
@@ -244,28 +256,21 @@ def build_scope_messages(question: str, profile: ProfileReport) -> list[Message]
 
 
 def parse_scope_response(text: str) -> RefusalDecision | None:
-    raw = text.strip()
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start == -1 or end < start:
-        raise ScopeParseError("拒答判定未返回 JSON 对象")
-    try:
-        payload = json.loads(raw[start : end + 1])
-    except json.JSONDecodeError as exc:
-        raise ScopeParseError(f"拒答判定 JSON 解析失败: {exc.msg}") from exc
-    if not isinstance(payload, dict):
-        raise ScopeParseError("拒答判定必须是 JSON 对象")
-
-    refuse = payload.get("refuse")
-    if not isinstance(refuse, bool):
-        raise ScopeParseError("refuse 必须是布尔值")
-    if not refuse:
+    payload = extract_json_object(
+        text,
+        error_type=ScopeParseError,
+        missing_message="拒答判定未返回 JSON 对象",
+        invalid_message="拒答判定 JSON 解析失败",
+        not_object_message="拒答判定必须是 JSON 对象",
+    )
+    model = validate_payload(payload, ScopePayload, error_type=ScopeParseError)
+    if not model.refuse:
         return None
 
-    category = payload.get("category")
+    category = model.category
     if not isinstance(category, str) or category not in REFUSAL_CODES:
         raise ScopeParseError("拒答类别非法")
-    reason = payload.get("reason")
+    reason = model.reason
     return RefusalDecision(
         code=category,
         reason=(

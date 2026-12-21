@@ -34,9 +34,9 @@ MVP、150 题评测集、流式反馈、真实模型全量复跑、LangGraph 主
 - 无
 
 ## 下一步
+- 按 docs/deployment.md 执行 Phase 0/Phase 1（Demo 上线）；域名 `prizm-agent.online`、`qwen-turbo`、邮箱登录+邀请码+DirectMail 激活/重置方案已定稿，待确认后开工
 - 还 DEBT-029：合并图内重试与 Repairer 重复
-- 还 DEBT-030：异常相关性结合真实 SQL 引用列
-- 还 DEBT-031：补拒答独立评测集或更确定性的缺数据/范围规则
+- 还 DEBT-030/031：异常相关性结合真实 SQL、补拒答评测/规则
 - 按需处理 DEBT-032/033/034/035：历史图表/面板回放、恢复列表用户隔离、会话库加密、checkpoint 清理
 
 ## 阻塞与风险
@@ -51,7 +51,7 @@ MVP、150 题评测集、流式反馈、真实模型全量复跑、LangGraph 主
 - 非阻塞：DEBT-007/008 主键与脏数值启发式；DEBT-003 CSV 编码回退；DEBT-006 费用依赖 provider 字段
 
 ## 关键入口
-- 需求：docs/requirements.md ｜ 架构：docs/architecture.md
+- 需求：docs/requirements.md ｜ 架构：docs/architecture.md ｜ 部署：docs/deployment.md
 - 技术债：docs/debts.md ｜ 待办：docs/backlog.md
 - 测试：`uv run pytest`（本机 `.venv\Scripts\python.exe -m pytest`，当前 411 项）｜ 启动：`uv run chainlit run app/main.py`
 - 容器：`docker build -t prizm .` 后 `docker run --rm -p 8000:8000 --env-file .env -v prizm-data:/data prizm`

@@ -9,6 +9,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_PYTHON_DOWNLOADS=never \
     UV_DEFAULT_INDEX=${PIP_INDEX_URL} \
     PATH="/app/.venv/bin:$PATH" \
+    PYTHONPATH=/app \
     CHAINLIT_APP_ROOT=/data \
     MPLCONFIGDIR=/tmp/matplotlib \
     PRIZM_USAGE_LEDGER_PATH=/data/usage.sqlite3 \

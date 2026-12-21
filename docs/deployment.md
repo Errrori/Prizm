@@ -52,10 +52,10 @@ Docker 容器 prizm（单进程）
 - 部署配置（Nginx 示例、容器运行/compose 模板、备份和清理命令）放入仓库 `deploy/` 目录，不放密码和真实 key。
 - Phase 2 上线前 `/data` 内的测试会话/上传文件/checkpoint 直接清空（已确认：旧数据为测试数据）。
 
-## 3. 模型选择（已确认：qwen-turbo）
+## 3. 模型选择（已确认：qwen3.8-flash，OpenAI 兼容端点）
 
-- 服务端固定使用 `qwen-turbo`（DashScope），前端不暴露模型切换。
-- 通过 `DASHSCOPE_API_KEY` 提供 key（已准备），只放服务器 `.env`，不进镜像、仓库、日志、会话库。
+- 服务端固定使用 `qwen3.8-flash`（阿里云百炼 / DashScope，最新 Flash 类），走 OpenAI 兼容端点，前端不暴露模型切换。原计划的 `qwen-turbo` 在当前账号百炼模型列表中不可用，已切换。
+- `.env` 配置：`PRIZM_DEFAULT_MODEL=openai/qwen3.8-flash`、`PRIZM_LLM_API_BASE=https://dashscope.aliyuncs.com/compatible-mode/v1`、`OPENAI_API_KEY=<DashScope API key>`（`detect_provider` 对 `openai/` 前缀按 openai 处理，因此 key 写 `OPENAI_API_KEY`；`DASHSCOPE_API_KEY` 可同时保留但不被该模型使用）。key 只放服务器 `.env`，不进镜像、仓库、日志、会话库。
 - 备选：`glm-4-flashx` 暂不配置（已确认，先记录，需要时只改 `.env`）；当前本地 `.env` 的 `deepseek-flash` 仅作参考，不强制沿用。
 - 上线前用 5～10 个代表性问题做冒烟验证；后续换模型只改服务端 `.env`。
 
@@ -186,7 +186,7 @@ Docker 容器 prizm（单进程）
 ### Phase 1：限制包 + 清理 + Demo 上线（已确认）
 
 - 按第 5.1 节改代码、补 pytest、更新文档、全量测试全绿；
-- 配置 `.env`（`qwen-turbo`、`DASHSCOPE_API_KEY`、第 4.1/4.2 节参数）；
+- 配置 `.env`（`openai/qwen3.8-flash`、`PRIZM_LLM_API_BASE`、`OPENAI_API_KEY`、第 4.1/4.2 节参数）；
 - 构建镜像并启动容器；配置 Nginx/Basic Auth/HTTPS；配置定时清理与备份；
 - 验收：上传/问答/澄清正常；额度耗尽提示；并发已满提示；上传超限拒绝；清理后过期文件与 checkpoint 被删除、活跃会话保留；重启后数据可恢复；图表中文正常显示。
 

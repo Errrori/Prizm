@@ -34,7 +34,7 @@ MVP、150 题评测集、流式反馈、真实模型全量复跑、LangGraph 主
 - 无
 
 ## 下一步
-- 按 docs/deployment.md 执行 Phase 0/Phase 1（Demo 上线）；域名 `prizm-agent.online`、`qwen-turbo`、邮箱登录+邀请码+DirectMail 激活/重置方案已定稿，待确认后开工
+- 按 docs/deployment.md 执行 Phase 0/Phase 1（Demo 上线）；域名 `prizm-agent.online`、模型 `openai/qwen3.8-flash`（DashScope OpenAI 兼容端点）、邮箱登录+邀请码+DirectMail 激活/重置方案已定稿；服务器已配 swap/ufw/容器并验证真实模型问答
 - 还 DEBT-029：合并图内重试与 Repairer 重复
 - 还 DEBT-030/031：异常相关性结合真实 SQL、补拒答评测/规则
 - 按需处理 DEBT-032/033/034/035：历史图表/面板回放、恢复列表用户隔离、会话库加密、checkpoint 清理

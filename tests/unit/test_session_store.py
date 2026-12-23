@@ -276,3 +276,90 @@ def test_app_helpers_rebuild_connector_and_snapshot(tmp_path: Path) -> None:
     assert snapshot["pending"] == record.pending
     assert snapshot["thread_id"] == "s1:1"
 
+
+def test_session_store_isolates_records_by_owner(tmp_path: Path) -> None:
+    clock = _Clock()
+    store = SessionStore(tmp_path / "sessions.sqlite3", now=clock)
+    try:
+        store.create_session(_record("a1", owner_id="alice"))
+        store.create_session(_record("b1", owner_id="bob"))
+        store.create_session(_record("legacy"))
+
+        assert [r.id for r in store.list_recent(owner_id="alice")] == ["a1"]
+        assert [r.id for r in store.list_recent(owner_id="bob")] == ["b1"]
+        assert store.get_session("b1", owner_id="alice") is None
+        assert store.get_session("b1", owner_id="bob") is not None
+        assert store.delete_session("b1", owner_id="alice") is False
+        assert store.get_session("b1", owner_id="bob") is not None
+        assert store.delete_session("b1", owner_id="bob") is True
+        assert store.get_session("b1", owner_id="bob") is None
+        assert store.get_session("legacy", owner_id="") is not None
+    finally:
+        store.close()
+
+
+def test_session_store_migrates_owner_id_column(tmp_path: Path) -> None:
+    import sqlite3
+
+    path = tmp_path / "old.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE sessions (
+            id TEXT PRIMARY KEY,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            dataset_path TEXT NOT NULL,
+            dataset_name TEXT NOT NULL,
+            dataset_kind TEXT NOT NULL,
+            source_label TEXT NOT NULL,
+            sheet_name TEXT,
+            table_name TEXT,
+            doc_path TEXT,
+            doc_name TEXT,
+            turn_count INTEGER NOT NULL DEFAULT 0,
+            memory_json TEXT NOT NULL DEFAULT '[]',
+            policies_json TEXT NOT NULL DEFAULT '{}',
+            policy_questions_json TEXT NOT NULL DEFAULT '{}',
+            last_question TEXT NOT NULL DEFAULT '',
+            pending_json TEXT,
+            checkpoint_thread_id TEXT,
+            instance_id TEXT,
+            turn_seq INTEGER NOT NULL DEFAULT 0
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO sessions (id, created_at, updated_at, dataset_path, dataset_name, "
+        "dataset_kind, source_label) VALUES ('old', 1, 1, 'a.csv', 'a.csv', 'csv', 'a.csv')"
+    )
+    conn.commit()
+    conn.close()
+
+    store = SessionStore(path)
+    try:
+        record = store.get_session("old", owner_id="")
+        assert record is not None
+        assert record.owner_id == ""
+        store.create_session(_record("new", owner_id="alice"))
+        assert [r.id for r in store.list_recent(owner_id="alice")] == ["new"]
+    finally:
+        store.close()
+
+
+def test_restore_rejects_session_of_other_owner() -> None:
+    import pytest
+
+    from prizm.session.restore import (
+        SessionOwnershipError,
+        connector_from_record,
+        snapshot_from_record,
+    )
+
+    record = _record("s1", owner_id="bob")
+    with pytest.raises(SessionOwnershipError):
+        connector_from_record(record, owner_id="alice")
+    with pytest.raises(SessionOwnershipError):
+        snapshot_from_record(record, owner_id="alice")
+    snapshot = snapshot_from_record(record, owner_id="bob")
+    assert snapshot["session_id"] == "bob:s1"

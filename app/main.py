@@ -11,6 +11,7 @@ from typing import Any
 import chainlit as cl
 import duckdb
 from app.streaming import run_streamed
+from chainlit.server import app as chainlit_app
 
 from prizm.agent.clarify import ClarifyGate, LLMAmbiguityJudge, LLMRelevanceJudge
 from prizm.agent.composer import ConclusionComposer
@@ -26,12 +27,16 @@ from prizm.agent.planner import Planner, build_mock_plan_response
 from prizm.agent.refusal import LLMScopeJudge, RefusalGate
 from prizm.agent.repair import RepairFailed
 from prizm.agent.trace import Trace
+from prizm.auth.mailer import DirectMailMailer, MailConfigError
+from prizm.auth.routes import register_auth_routes
+from prizm.auth.service import AuthService
+from prizm.auth.store import AuthError, AuthStore
 from prizm.config import Settings, get_settings
 from prizm.datasource.base import BaseConnector
 from prizm.datasource.csv_connector import CsvConnector
 from prizm.datasource.excel_connector import ExcelConnector, list_excel_sheets
 from prizm.datasource.sqlite_connector import SqliteConnector, list_sqlite_tables
-from prizm.datasource.upload_path import normalize_upload_path
+from prizm.datasource.upload_path import namespaced_upload_path
 from prizm.engine.duckdb_engine import DuckDBEngine, QueryTimeoutError
 from prizm.llm.adapter import LLMError, build_llm
 from prizm.profiling.profiler import format_profile_report
@@ -43,13 +48,19 @@ from prizm.session.restore import (
     connector_from_record,
     snapshot_from_record,
 )
-from prizm.session.store import SessionRecord, SessionStore
+from prizm.session.store import SessionRecord, SessionStore, checkpoint_session_id
 from prizm.utils.limits import (
     ConcurrencyLimiter,
     UploadTooLargeError,
     ensure_upload_size,
 )
-from prizm.utils.tokens import QuotaExceededError, SessionTurnCounter, SqliteUsageLedger
+from prizm.utils.tokens import (
+    CombinedUsageLedger,
+    QuotaExceededError,
+    SessionTurnCounter,
+    SqliteUsageLedger,
+    SqliteUserUsageLedger,
+)
 
 _RESTORE_LIMIT = 5
 _NEW_SESSION = "__new_session__"
@@ -58,6 +69,8 @@ _SENSITIVE_DATA_NOTICE = "请勿上传包含敏感个人信息或商业机密的
 
 _usage_ledger = SqliteUsageLedger(get_settings().usage_ledger_path)
 _session_store: SessionStore | None = None
+_auth_store: AuthStore | None = None
+_auth_service: AuthService | None = None
 _analysis_limiter: ConcurrencyLimiter | None = None
 
 
@@ -75,9 +88,77 @@ def _get_session_store(settings: Settings) -> SessionStore:
     return _session_store
 
 
+def _get_auth_store(settings: Settings) -> AuthStore:
+    global _auth_store
+    if _auth_store is None:
+        _auth_store = AuthStore(settings.auth_db_path)
+    return _auth_store
+
+
+def _get_auth_service(settings: Settings) -> AuthService:
+    global _auth_service
+    if _auth_service is None:
+        store = _get_auth_store(settings)
+        try:
+            mailer = DirectMailMailer.from_settings(settings, quota_store=store)
+        except MailConfigError:
+            mailer = None
+        _auth_service = AuthService(
+            store,
+            mailer=mailer,
+            invite_required=settings.invite_required,
+        )
+    return _auth_service
+
+
+@cl.password_auth_callback
+async def password_auth_callback(username: str, password: str) -> cl.User | None:
+    # DEBT-036: Chainlit 内置登录失败只显示通用错误, 无法区分未激活并提示去激活。
+    service = _get_auth_service(get_settings())
+    try:
+        user = service.login(username, password)
+    except (AuthError, ValueError):
+        return None
+    return cl.User(
+        identifier=user.id,
+        display_name=user.email,
+        metadata={"email": user.email, "owner_id": user.id},
+    )
+
+
+def _current_owner_id() -> str | None:
+    user = cl.user_session.get("user")
+    if user is None:
+        return None
+    metadata = getattr(user, "metadata", None)
+    if isinstance(metadata, dict):
+        owner = metadata.get("owner_id")
+        if isinstance(owner, str) and owner.strip():
+            return owner.strip()
+    identifier = getattr(user, "identifier", None)
+    if isinstance(identifier, str) and identifier.strip():
+        return identifier.strip()
+    return None
+
+
+def _build_usage_ledger(settings: Settings, owner_id: str):
+    if not owner_id:
+        return _usage_ledger
+    user_ledger = SqliteUserUsageLedger(settings.usage_ledger_path, owner_id)
+    return CombinedUsageLedger(
+        _usage_ledger,
+        user_ledger,
+        user_budget=settings.user_daily_token_budget,
+    )
+
+
 @cl.on_chat_start
 async def on_chat_start() -> None:
     settings = get_settings()
+    owner_id = _current_owner_id()
+    if owner_id is None:
+        await cl.Message(content="请先登录后再开始分析。").send()
+        return
     store = _get_session_store(settings)
     cleanup_expired(
         store=store,
@@ -85,20 +166,31 @@ async def on_chat_start() -> None:
         upload_roots=default_upload_roots(),
         checkpoint_db_path=settings.checkpoint_db_path,
     )
-    records = store.list_recent(limit=_RESTORE_LIMIT, ttl_days=settings.session_ttl_days)
+    records = store.list_recent(
+        limit=_RESTORE_LIMIT,
+        ttl_days=settings.session_ttl_days,
+        owner_id=owner_id,
+    )
     if records:
         selected = await _ask_restore(records)
         if selected == _NEW_SESSION:
             pass
         elif selected is not None:
-            record = store.get_session(selected)
-            if record is not None and await _restore_session(settings, store, record):
+            record = store.get_session(selected, owner_id=owner_id)
+            if record is not None and await _restore_session(
+                settings, store, record, owner_id=owner_id
+            ):
                 return
             await cl.Message(content="恢复会话失败，请重新上传数据文件。").send()
-    await _start_new_session(settings, store)
+    await _start_new_session(settings, store, owner_id=owner_id)
 
 
-async def _start_new_session(settings: Settings, store: SessionStore) -> None:
+async def _start_new_session(
+    settings: Settings,
+    store: SessionStore,
+    *,
+    owner_id: str,
+) -> None:
     files = await cl.AskFileMessage(
         content=(
             "请上传一个数据文件（CSV / Excel .xlsx / SQLite），"
@@ -153,10 +245,21 @@ async def _start_new_session(settings: Settings, store: SessionStore) -> None:
         await cl.Message(content=str(exc)).send()
         return
 
+    session_id = uuid.uuid4().hex
     try:
-        data_path = normalize_upload_path(uploaded.path, uploaded.name)
+        data_path = namespaced_upload_path(
+            uploaded.path,
+            uploaded.name,
+            owner_id=owner_id,
+            session_id=session_id,
+        )
         doc_path = (
-            normalize_upload_path(doc_file.path, doc_file.name)
+            namespaced_upload_path(
+                doc_file.path,
+                doc_file.name,
+                owner_id=owner_id,
+                session_id=session_id,
+            )
             if doc_file is not None and doc_file.path is not None
             else None
         )
@@ -178,7 +281,6 @@ async def _start_new_session(settings: Settings, store: SessionStore) -> None:
         await cl.Message(content="读取数据说明文档失败，请重试。").send()
         return
 
-    session_id = uuid.uuid4().hex
     try:
         orchestrator, dictionary_count = _build_orchestrator(
             settings,
@@ -186,6 +288,7 @@ async def _start_new_session(settings: Settings, store: SessionStore) -> None:
             selection.source_label,
             doc_entries,
             session_id=session_id,
+            owner_id=owner_id,
         )
     except (OSError, ValueError) as exc:
         await cl.Message(content=f"读取数据源失败：{exc}").send()
@@ -197,6 +300,7 @@ async def _start_new_session(settings: Settings, store: SessionStore) -> None:
         dataset_name=uploaded.name,
         dataset_kind=selection.kind,
         source_label=selection.source_label,
+        owner_id=owner_id,
         sheet_name=selection.sheet_name,
         table_name=selection.table_name,
         doc_path=str(doc_path) if doc_path is not None else None,
@@ -204,7 +308,7 @@ async def _start_new_session(settings: Settings, store: SessionStore) -> None:
     )
     store.create_session(record)
     turns = SessionTurnCounter(settings.session_turn_limit)
-    _bind_session(orchestrator, turns, session_id)
+    _bind_session(orchestrator, turns, session_id, owner_id=owner_id)
 
     content = _profile_content(
         orchestrator,
@@ -223,10 +327,12 @@ async def _restore_session(
     settings: Settings,
     store: SessionStore,
     record: SessionRecord,
+    *,
+    owner_id: str,
 ) -> bool:
     try:
-        selection = connector_from_record(record)
-    except (OSError, ValueError) as exc:
+        selection = connector_from_record(record, owner_id=owner_id)
+    except (OSError, ValueError, PermissionError) as exc:
         await cl.Message(content=f"恢复会话失败：{exc}").send()
         return False
 
@@ -242,14 +348,15 @@ async def _restore_session(
             selection.source_label,
             doc_entries,
             session_id=record.id,
+            owner_id=owner_id,
         )
-        orchestrator.restore(snapshot_from_record(record))
-    except (OSError, ValueError) as exc:
+        orchestrator.restore(snapshot_from_record(record, owner_id=owner_id))
+    except (OSError, ValueError, PermissionError) as exc:
         await cl.Message(content=f"恢复会话失败：{exc}").send()
         return False
 
     turns = SessionTurnCounter(settings.session_turn_limit, used=record.turn_count)
-    _bind_session(orchestrator, turns, record.id)
+    _bind_session(orchestrator, turns, record.id, owner_id=owner_id)
     await cl.Message(
         content=(
             f"已恢复会话：`{record.source_label}`"
@@ -267,10 +374,13 @@ def _bind_session(
     orchestrator: Orchestrator,
     turns: SessionTurnCounter,
     session_id: str,
+    *,
+    owner_id: str,
 ) -> None:
     cl.user_session.set("orchestrator", orchestrator)
     cl.user_session.set("turns", turns)
     cl.user_session.set("session_id", session_id)
+    cl.user_session.set("owner_id", owner_id)
 
 
 def _build_orchestrator(
@@ -280,6 +390,7 @@ def _build_orchestrator(
     doc_entries: tuple[DictionaryEntry, ...],
     *,
     session_id: str,
+    owner_id: str | None = None,
 ) -> tuple[Orchestrator, int]:
     engine = DuckDBEngine(
         memory_limit=settings.duckdb_memory_limit,
@@ -289,10 +400,11 @@ def _build_orchestrator(
     llm = build_llm(
         settings,
         response=build_mock_plan_response(connector.view_name) if settings.is_mock else None,
-        ledger=_usage_ledger,
+        ledger=_build_usage_ledger(settings, owner_id or ""),
     )
     ambiguity_judge = None if settings.is_mock else LLMAmbiguityJudge(llm)
     relevance_judge = None if settings.is_mock else LLMRelevanceJudge(llm)
+    scoped_session_id = checkpoint_session_id(owner_id, session_id)
     orchestrator = Orchestrator(
         connector,
         engine,
@@ -305,7 +417,7 @@ def _build_orchestrator(
         refusal_gate=RefusalGate(
             scope_judge=None if settings.is_mock else LLMScopeJudge(llm),
         ),
-        session_id=session_id,
+        session_id=scoped_session_id,
         checkpointer=build_sqlite_checkpointer(settings.checkpoint_db_path),
     )
     generated_entries = build_data_dictionary(
@@ -389,7 +501,7 @@ def _persist_state(
 
 
 async def _ask_restore(records: Sequence[SessionRecord]) -> str | None:
-    # DEBT-033: 恢复列表按全局最近会话展示, 未按用户/浏览器隔离。
+    # DEBT-033 已还清: 恢复列表按 owner_id 过滤, 仅展示当前用户会话。
     actions = [
         cl.Action(
             name="restore_session",
@@ -610,6 +722,10 @@ async def _handle_message_result(
 
 @cl.on_message
 async def on_message(message: cl.Message) -> None:
+    owner_id = _current_owner_id()
+    if owner_id is None:
+        await cl.Message(content="请先登录后再开始分析。").send()
+        return
     orchestrator: Orchestrator | None = cl.user_session.get("orchestrator")
     if orchestrator is None:
         await cl.Message(content="请先上传数据文件。").send()
@@ -618,7 +734,7 @@ async def on_message(message: cl.Message) -> None:
     settings = get_settings()
     store = _get_session_store(settings)
     session_id: str | None = cl.user_session.get("session_id")
-    if session_id is None:
+    if session_id is None or store.get_session(session_id, owner_id=owner_id) is None:
         await cl.Message(content="会话状态丢失，请重新上传数据文件。").send()
         return
 
@@ -752,3 +868,9 @@ def _selected_value(response: Any) -> str | None:
         if isinstance(inner, str):
             return inner
     return None
+
+
+register_auth_routes(
+    chainlit_app,
+    service_provider=lambda: _get_auth_service(get_settings()),
+)

@@ -1,6 +1,6 @@
 # Prizm 部署方案
 
-> 状态：方案已定稿（Phase 0/1 待实施，Phase 2 方案已确认、待 Phase 1 上线后实施）；实施过程中按阶段更新。
+> 状态：方案已定稿；Phase 0 已完成，Phase 1 代码已完成（待服务器更新验收），Phase 2 代码已完成（待服务器上线验收）；实施过程中按阶段更新。
 > 关联文档：`docs/requirements.md`、`docs/architecture.md`、`docs/debts.md`、`docs/backlog.md`。
 
 ## 1. 目标与环境
@@ -119,7 +119,7 @@ Docker 容器 prizm（单进程）
 - checkpoint 按 `session_id:` 前缀删除该会话的所有 thread（`session_id:turn_seq`），保留活跃会话；
 - 清理入口可在应用启动时调用，也可由定时任务调用。
 
-### 5.2 Phase 2：邮箱登录 + 多租户（已确认）
+### 5.2 Phase 2：邮箱登录 + 多租户（已实施）
 
 登录方式：**自建邮箱账号密码**（邮箱 + 密码，不依赖第三方账号）；注册需**一次性邀请码**，注册时发送邮箱**激活码**，密码找回通过**邮件重置**。每个用户独立空间（多租户粒度为 USER）。邮件发送走**阿里云邮件推送 DirectMail**。
 
@@ -144,6 +144,7 @@ Docker 容器 prizm（单进程）
 - 登录：仅 `active` 用户可登录；失败提示不区分“邮箱不存在/密码错误”；密码最小长度 8 位；bcrypt 哈希。
 - 密码找回：输入邮箱 → 仅当邮箱已注册且 `active` 时发送重置邮件（对未注册邮箱也返回相同成功提示，防枚举），受邮件配额与冷却约束。
 - 旧数据迁移：Phase 2 上线前清空 `/data` 的测试会话、上传文件、checkpoint（已确认，不需要迁移归属）。
+- 已实现入口：`src/prizm/auth/`（`AuthStore` / `AuthService` / `DirectMailMailer` / 路由）、`scripts/manage_invites.py`（`generate` / `list` / `revoke`）、Chainlit `@cl.password_auth_callback` 与 `/register`、`/activate`、`/forgot-password`、`/reset` 页面；会话表已自动迁移 `owner_id`，上传文件按 `<owner_id>/<session_id>` 隔离，checkpoint thread 带 owner 前缀，用户每日 token 配额与全局额度同时生效。
 
 ### 5.3 Phase 3：可选增强（待确认）
 
@@ -192,7 +193,7 @@ Docker 容器 prizm（单进程）
 - 服务器 `git pull` → 重建镜像与容器；更新 `/data/chainlit.md`；按 `deploy/crontab.example` 配置每天 03:00 清理、04:00 备份（保留 7 份）；重新加载 Nginx 配置；
 - 验收：上传/问答/澄清正常；额度耗尽提示；并发已满提示；上传超限拒绝；清理后过期文件与 checkpoint 被删除、活跃会话保留；重启后数据可恢复；图表中文正常显示。
 
-### Phase 2：邮箱登录 + 多租户（方案已确认，Phase 1 上线后立即实施）
+### Phase 2：邮箱登录 + 多租户（代码已完成，待服务器上线验收）
 
 - 按第 5.2 节实现认证、邀请码、邮件激活/重置、DirectMail 配额、`owner_id` 隔离、按用户配额与清理；
 - 上线前清空 `/data` 测试数据；

@@ -74,6 +74,43 @@ class Settings(BaseSettings):
         validation_alias="PRIZM_UPLOAD_MAX_MB",
     )
 
+    auth_db_path: str = Field(
+        default=".data/auth.sqlite3",
+        validation_alias="PRIZM_AUTH_DB_PATH",
+    )
+    mail_total_limit: int = Field(
+        default=1800,
+        ge=0,
+        validation_alias="PRIZM_MAIL_TOTAL_LIMIT",
+    )
+    invite_required: bool = Field(
+        default=True,
+        validation_alias="PRIZM_INVITE_REQUIRED",
+    )
+    user_daily_token_budget: int = Field(
+        default=50_000,
+        ge=0,
+        validation_alias="PRIZM_USER_DAILY_TOKEN_BUDGET",
+    )
+
+    smtp_host: str = Field(
+        default="smtpdm.aliyun.com",
+        validation_alias="PRIZM_SMTP_HOST",
+    )
+    smtp_port: int = Field(
+        default=465,
+        ge=1,
+        le=65535,
+        validation_alias="PRIZM_SMTP_PORT",
+    )
+    smtp_user: str | None = Field(default=None, validation_alias="PRIZM_SMTP_USER")
+    smtp_password: str | None = Field(default=None, validation_alias="PRIZM_SMTP_PASSWORD")
+    smtp_from_addr: str | None = Field(default=None, validation_alias="PRIZM_SMTP_FROM_ADDR")
+    smtp_from_name: str = Field(
+        default="Prizm",
+        validation_alias="PRIZM_SMTP_FROM_NAME",
+    )
+
     openai_api_key: str | None = Field(default=None, validation_alias="OPENAI_API_KEY")
     dashscope_api_key: str | None = Field(default=None, validation_alias="DASHSCOPE_API_KEY")
     anthropic_api_key: str | None = Field(default=None, validation_alias="ANTHROPIC_API_KEY")

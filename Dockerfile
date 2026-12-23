@@ -14,7 +14,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MPLCONFIGDIR=/tmp/matplotlib \
     PRIZM_USAGE_LEDGER_PATH=/data/usage.sqlite3 \
     PRIZM_SESSION_DB_PATH=/data/sessions.sqlite3 \
-    PRIZM_CHECKPOINT_DB_PATH=/data/checkpoints.sqlite3
+    PRIZM_CHECKPOINT_DB_PATH=/data/checkpoints.sqlite3 \
+    PRIZM_AUTH_DB_PATH=/data/auth.sqlite3
 
 # CJK 字体供 matplotlib 图表使用；避免中文显示方框。
 RUN apt-get update \

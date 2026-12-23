@@ -229,3 +229,37 @@ def test_default_upload_roots_uses_chainlit_app_root(
     monkeypatch.setenv("CHAINLIT_APP_ROOT", str(tmp_path / "root"))
 
     assert default_upload_roots() == (tmp_path / "root" / ".files",)
+
+def test_cleanup_deletes_only_expired_owner_scoped_checkpoints(tmp_path: Path) -> None:
+    upload_root = tmp_path / ".files"
+    upload_root.mkdir()
+    expired_file = upload_root / "old.csv"
+    active_file = upload_root / "active.csv"
+    expired_file.write_text("x", encoding="utf-8")
+    active_file.write_text("x", encoding="utf-8")
+    checkpoint_db = _checkpoint_db(
+        tmp_path / "checkpoints.sqlite3",
+        ["alice:s1:0", "alice:s10:0", "bob:s2:0"],
+    )
+    clock = _Clock()
+    store = SessionStore(tmp_path / "sessions.sqlite3", now=clock)
+    try:
+        store.create_session(_record("s1", str(expired_file), owner_id="alice"))
+        clock.advance(86400 * 20)
+        store.create_session(_record("s2", str(active_file), owner_id="bob"))
+        store.create_session(_record("s10", str(active_file), owner_id="alice"))
+        store.touch("s2")
+        store.touch("s10")
+        result = cleanup_expired(
+            store=store,
+            ttl_days=15,
+            upload_roots=(upload_root,),
+            checkpoint_db_path=checkpoint_db,
+        )
+        threads = _thread_ids(checkpoint_db, "checkpoints")
+    finally:
+        store.close()
+
+    assert result.deleted_sessions == ("s1",)
+    assert "alice:s1:0" not in threads
+    assert threads == {"alice:s10:0", "bob:s2:0"}

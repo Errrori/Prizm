@@ -22,6 +22,7 @@ dependencies = [
     "langgraph-checkpoint-sqlite>=2.0",
     "langchain-core>=0.3",
     "langchain-litellm>=0.1",
+    "bcrypt>=4.0",
 ]
 
 [project.optional-dependencies]

@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     dataset_name TEXT NOT NULL,
     dataset_kind TEXT NOT NULL,
     source_label TEXT NOT NULL,
+    owner_id TEXT NOT NULL DEFAULT '',
     sheet_name TEXT,
     table_name TEXT,
     doc_path TEXT,
@@ -55,6 +56,13 @@ CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, seq);
 """
 
 
+def checkpoint_session_id(owner_id: str | None, session_id: str) -> str:
+    """checkpoint thread 的会话作用域：有 owner 时带 owner 前缀，避免跨用户碰撞。"""
+    owner = (owner_id or "").strip()
+    session = session_id.strip()
+    return f"{owner}:{session}" if owner else session
+
+
 @dataclass(slots=True)
 class SessionRecord:
     """可恢复会话的元数据与多轮状态。"""
@@ -64,6 +72,7 @@ class SessionRecord:
     dataset_name: str
     dataset_kind: str
     source_label: str
+    owner_id: str = ''
     created_at: float = 0.0
     updated_at: float = 0.0
     sheet_name: str | None = None
@@ -130,7 +139,22 @@ class SessionStore:
         with self._lock:
             self._conn.execute("PRAGMA foreign_keys = ON")
             self._conn.executescript(_SCHEMA)
+            self._migrate()
             self._conn.commit()
+
+    def _migrate(self) -> None:
+        columns = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(sessions)").fetchall()
+        }
+        if "owner_id" not in columns:
+            self._conn.execute(
+                "ALTER TABLE sessions ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''"
+            )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_owner_updated "
+            "ON sessions(owner_id, updated_at DESC)"
+        )
 
     @property
     def path(self) -> Path:
@@ -155,11 +179,11 @@ class SessionStore:
                 """
                 INSERT INTO sessions (
                     id, created_at, updated_at, dataset_path, dataset_name,
-                    dataset_kind, source_label, sheet_name, table_name,
+                    dataset_kind, source_label, owner_id, sheet_name, table_name,
                     doc_path, doc_name, turn_count, memory_json, policies_json,
                     policy_questions_json, last_question, pending_json,
                     checkpoint_thread_id, instance_id, turn_seq
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.id,
@@ -169,6 +193,7 @@ class SessionStore:
                     record.dataset_name,
                     record.dataset_kind,
                     record.source_label,
+                    record.owner_id,
                     record.sheet_name,
                     record.table_name,
                     record.doc_path,
@@ -189,12 +214,23 @@ class SessionStore:
         record.updated_at = updated_at
         return record
 
-    def get_session(self, session_id: str) -> SessionRecord | None:
+    def get_session(
+        self,
+        session_id: str,
+        *,
+        owner_id: str | None = None,
+    ) -> SessionRecord | None:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM sessions WHERE id = ?",
-                (session_id,),
-            ).fetchone()
+            if owner_id is None:
+                row = self._conn.execute(
+                    "SELECT * FROM sessions WHERE id = ?",
+                    (session_id,),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM sessions WHERE id = ? AND owner_id = ?",
+                    (session_id, owner_id),
+                ).fetchone()
         if row is None:
             return None
         return _row_to_session(row)
@@ -204,6 +240,7 @@ class SessionStore:
         *,
         limit: int = 5,
         ttl_days: int = 15,
+        owner_id: str | None = None,
     ) -> tuple[SessionRecord, ...]:
         if limit < 1:
             raise ValueError("limit 必须是 >= 1 的整数")
@@ -211,11 +248,18 @@ class SessionStore:
             raise ValueError("ttl_days 必须是非负整数")
         cutoff = self._now() - ttl_days * 86400
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM sessions WHERE updated_at >= ? "
-                "ORDER BY updated_at DESC LIMIT ?",
-                (cutoff, limit),
-            ).fetchall()
+            if owner_id is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM sessions WHERE updated_at >= ? "
+                    "ORDER BY updated_at DESC LIMIT ?",
+                    (cutoff, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM sessions WHERE updated_at >= ? AND owner_id = ? "
+                    "ORDER BY updated_at DESC LIMIT ?",
+                    (cutoff, owner_id, limit),
+                ).fetchall()
         return tuple(_row_to_session(row) for row in rows)
 
     def save_state(
@@ -322,10 +366,25 @@ class SessionStore:
             )
             self._conn.commit()
 
-    def delete_session(self, session_id: str) -> None:
+    def delete_session(
+        self,
+        session_id: str,
+        *,
+        owner_id: str | None = None,
+    ) -> bool:
         with self._lock:
-            self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            if owner_id is None:
+                cursor = self._conn.execute(
+                    "DELETE FROM sessions WHERE id = ?",
+                    (session_id,),
+                )
+            else:
+                cursor = self._conn.execute(
+                    "DELETE FROM sessions WHERE id = ? AND owner_id = ?",
+                    (session_id, owner_id),
+                )
             self._conn.commit()
+            return cursor.rowcount > 0
 
     def prune(self, *, ttl_days: int = 15) -> int:
         return len(self.prune_expired(ttl_days=ttl_days))
@@ -371,6 +430,7 @@ def _row_to_session(row: sqlite3.Row) -> SessionRecord:
         dataset_name=str(row["dataset_name"]),
         dataset_kind=str(row["dataset_kind"]),
         source_label=str(row["source_label"]),
+        owner_id=str(row["owner_id"]) if row["owner_id"] is not None else "",
         created_at=float(row["created_at"]),
         updated_at=float(row["updated_at"]),
         sheet_name=_optional_str(row["sheet_name"]),
@@ -405,4 +465,9 @@ def _optional_str(value: Any) -> str | None:
     return None if value is None else str(value)
 
 
-__all__ = ["SessionMessage", "SessionRecord", "SessionStore"]
+__all__ = [
+    "SessionMessage",
+    "SessionRecord",
+    "SessionStore",
+    "checkpoint_session_id",
+]

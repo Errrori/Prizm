@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from prizm.agent.graph import delete_session_checkpoints
-from prizm.session.store import SessionStore
+from prizm.session.store import SessionStore, checkpoint_session_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +90,7 @@ def cleanup_expired(
     if checkpoint_db_path is not None:
         deleted_checkpoints = delete_session_checkpoints(
             checkpoint_db_path,
-            (record.id for record in expired),
+            (checkpoint_session_id(record.owner_id, record.id) for record in expired),
         )
     return CleanupResult(
         deleted_sessions=tuple(record.id for record in expired),

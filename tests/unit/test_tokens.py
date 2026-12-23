@@ -157,3 +157,44 @@ def test_sqlite_ledger_rejects_invalid_budget(tmp_path) -> None:
 
     with pytest.raises(ValueError, match="budget"):
         ledger.remaining(-1)
+
+def test_sqlite_user_ledger_isolates_users_and_persists(tmp_path) -> None:
+    from prizm.utils.tokens import SqliteUserUsageLedger
+
+    path = tmp_path / "usage.sqlite3"
+    clock = FakeClock(date(2026, 1, 1))
+    alice = SqliteUserUsageLedger(path, "alice", today=clock)
+    bob = SqliteUserUsageLedger(path, "bob", today=clock)
+    alice.record(Usage(total_tokens=40))
+    assert alice.snapshot().total_tokens == 40
+    assert bob.snapshot().total_tokens == 0
+    assert SqliteUserUsageLedger(path, "alice", today=clock).snapshot().total_tokens == 40
+    clock.advance(1)
+    assert alice.snapshot().total_tokens == 0
+
+
+def test_combined_ledger_checks_global_and_user_budgets(tmp_path) -> None:
+    from prizm.utils.tokens import CombinedUsageLedger, SqliteUserUsageLedger
+
+    path = tmp_path / "usage.sqlite3"
+    global_ledger = SqliteUsageLedger(path)
+    alice_ledger = SqliteUserUsageLedger(path, "alice")
+    combined = CombinedUsageLedger(global_ledger, alice_ledger, user_budget=100)
+    combined.ensure_available(1000)
+    combined.record(Usage(total_tokens=100))
+    assert global_ledger.snapshot().total_tokens == 100
+    assert alice_ledger.snapshot().total_tokens == 100
+    with pytest.raises(QuotaExceededError):
+        combined.ensure_available(1000)
+    with pytest.raises(QuotaExceededError):
+        SqliteUsageLedger(path).ensure_available(100)
+
+    bob_combined = CombinedUsageLedger(
+        SqliteUsageLedger(path),
+        SqliteUserUsageLedger(path, "bob"),
+        user_budget=100,
+    )
+    bob_combined.ensure_available(1000)
+    bob_combined.record(Usage(total_tokens=100))
+    with pytest.raises(QuotaExceededError):
+        bob_combined.ensure_available(1000)

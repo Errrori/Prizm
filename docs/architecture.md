@@ -44,6 +44,8 @@
 
 会话持久化：`prizm/session/store.py` 用 stdlib SQLite 保存会话元数据、多轮状态与历史消息，LangGraph checkpointer 改为 `SqliteSaver`；默认路径 `.data/sessions.sqlite3` / `.data/checkpoints.sqlite3`，见 ADR-0012。
 
+认证与多租户：`prizm/auth/` 用 stdlib SQLite 存账号/邀请码/验证码/邮件配额，bcrypt 哈希密码，`DirectMailMailer` 走 SMTP SSL 并在发送前原子占用邮件额度；Chainlit password auth + FastAPI HTML 路由提供注册/激活/重置；`SessionStore` 的 `owner_id` 隔离会话、上传文件与 checkpoint，见 ADR-0015。
+
 ## 3. 架构总览
 
 ```mermaid
@@ -186,6 +188,13 @@ flowchart TD
 - **代价**：并发限制为进程内单实例计数，不支持多副本；清理只处理过期会话引用的文件，上传目录中未被任何会话引用的残留文件暂不回收。
 - **重估条件**：多副本部署、或上传目录出现无主残留文件需回收时。
 
+### ADR-0015 邮箱登录、邀请码与多租户隔离
+- **决策**：新增 `prizm/auth/`：`AuthStore`（SQLite `auth.sqlite3`：`users` / `invite_codes` / `verification_codes` / `mail_usage`）与 `AuthService` 实现邀请码一次性注册、6 位激活码（15 分钟/5 次尝试）、bcrypt 密码、一次性重置令牌（30 分钟，重置后作废旧令牌）、登录状态校验；`DirectMailMailer` 使用 `smtplib.SMTP_SSL`，发送前通过 `reserve_mail` 原子占用总额度（默认 1800）与单邮箱 60 秒冷却/每日 5 封，失败也计数，日志不输出收件人；`scripts/manage_invites.py` 管理员生成/查看/吊销邀请码；`auth/routes.py` 挂载 `/register`、`/activate`、`/forgot-password`、`/reset` HTML 表单并做进程内 IP 滑窗限流；`app/main.py` 启用 Chainlit `password_auth_callback`。`SessionStore` 增加 `owner_id` 与启动迁移，`list_recent / get_session / delete_session` 按 owner 过滤，恢复重建校验归属；上传文件按 `<owner_id>/<session_id>` 隔离；checkpoint thread 用 `checkpoint_session_id(owner_id, session_id)` 带 owner 前缀；`utils/tokens` 新增 `SqliteUserUsageLedger` 与 `CombinedUsageLedger`，同时检查全局与每用户每日配额。
+- **理由**：满足 Phase 2 邮箱登录与多租户隔离，保护 2 GiB 单机资源与邮件总额度；沿用 stdlib SQLite/bcrypt/SMTP，不引入额外服务；`owner_id` 与 checkpoint/上传路径绑定，从数据层阻断跨用户访问。
+- **被否**：第三方 OAuth——引入外部依赖且不受控；JWT 自建会话——增加密钥管理与吊销复杂度；把用户身份只放在 Chainlit session 内存——重启/多会话无法可靠隔离；邮件失败不计数——可能超过云厂商总额度。
+- **代价**：IP 限流为进程内单实例；邮件额度用尽后不重置（按总次数限制）；账号/会话库仍为明文 SQLite（DEBT-034，已确认接受访问控制保护）；历史会话不恢复图表/透明面板（DEBT-032）仍是已知限制。
+- **重估条件**：多副本部署需要共享限流/状态，或需要对外审计与更严格会话加密时。
+
 ## 6. 不变量（不可违背）
 
 - **密钥**：仅来自环境变量，只存内存；不落盘、不打日志、不进仓库。
@@ -234,12 +243,13 @@ Prizm/
 │  ├─ sandbox/               # policy / executor / runner（pandas 兜底）
 │  ├─ rag/                   # index / retriever / langchain_retriever / ingest
 │  ├─ session/               # store（会话/消息 SQLite）/ restore（重建 connector 与快照）/ cleanup（过期清理）
+│  ├─ auth/                  # store（账号/邀请码/验证码/邮件配额）/ service / mailer / routes / ratelimit / security
 │  ├─ viz/charts.py          # chart spec → matplotlib PNG
-│  └─ utils/                 # logging / tokens（额度）/ limits（并发与上传限制）
+│  └─ utils/                 # logging / tokens（全局+用户额度）/ limits（并发与上传限制）
 ├─ deploy/                   # Nginx / 容器 / compose / 清理 / 备份 / crontab 模板
 ├─ tests/{unit,integration,fixtures}
 ├─ eval/{datasets,build_tasks.py,run_eval.py,run_clarify.py,run_rag.py,anomaly_expectations.json,tasks.jsonl,rag_tasks.jsonl,metrics.py}
-└─ scripts/gen_data_dict.py
+└─ scripts/gen_data_dict.py + manage_invites.py
 ```
 
 ## 9. 已落地接口（阶段 1 / P0 / P1）
@@ -279,3 +289,10 @@ Prizm/
 - `prizm.agent.graph.delete_session_checkpoints(db_path, session_ids) -> int`：按 `session_id` 或 `session_id:*` 精确清理 `checkpoints`/`writes` 表行。
 - `prizm.datasource.upload_path.normalize_upload_path(path, original_name) -> Path`：按原始文件名后缀补正/纠正 Chainlit 落地文件（`mimetypes.guess_extension` 对部分 xlsx 返回空导致 UUID 文件无后缀），未知后缀不改名；上传时数据文件与说明文档均规整后再构建 connector 与写入 `SessionRecord.dataset_path/doc_path`。
 - `app/main.py` 在线限制：分析入口（提问与恢复后的澄清流程）用全局 `ConcurrencyLimiter`，满时提示“当前使用人数较多，请稍后再试”；`on_chat_start` 调用 `cleanup_expired`；上传后再次校验数据文件与说明文档大小（超限提示并拒绝）；上传提示与 `chainlit.md` 含“请勿上传敏感数据”提示。
+- `prizm.auth.store.AuthStore(path, now=...)`：`create_invite / list_invites / revoke_invite / register_user / get_user / get_user_by_id / authenticate / issue_activation_code / activate_user / issue_reset_token / reset_password / reserve_mail / mail_total_sent / mail_daily_sent`；错误类型 `InvalidInviteError / EmailAlreadyExistsError / InvalidCredentialsError / AccountPendingError / InvalidActivationCodeError / InvalidResetTokenError / MailQuotaExceededError / MailCooldownError / MailDailyLimitError`。
+- `prizm.auth.mailer`：`SmtpConfig`、`smtp_config_from_settings(settings)`、`DirectMailMailer.from_settings(settings, quota_store=store)`，提供 `send_activation_code(email, code)` 与 `send_reset_link(email, link)`；`prizm.auth.service.AuthService(store, *, mailer=None, invite_required=True)` 提供 `register / activate / login / request_password_reset / reset_password`；`prizm.auth.routes.register_auth_routes(app, service_provider=..., limiter=...)` 挂载注册/激活/找回/重置页面；`prizm.auth.ratelimit.SlidingWindowLimiter` 做进程内 IP 限流。
+- `prizm.session.store`：`SessionRecord.owner_id`、`checkpoint_session_id(owner_id, session_id)`；`SessionStore` 启动迁移 `owner_id` 列，`list_recent / get_session / delete_session` 支持 `owner_id` 过滤；`prizm.session.restore` 的 `connector_from_record / snapshot_from_record` 支持 `owner_id` 校验并抛 `SessionOwnershipError`。
+- `prizm.datasource.upload_path.namespaced_upload_path(path, original_name, *, owner_id, session_id, app_root=None)` 把文件移动到 `.files/<owner_id>/<session_id>/`。
+- `prizm.utils.tokens.SqliteUserUsageLedger(path, user_id)` 按用户+日期 upsert；`CombinedUsageLedger(global_ledger, user_ledger, user_budget=...)` 同时检查全局与用户每日额度（`user_budget <= 0` 表示不限该维度）。
+- `scripts/manage_invites.py`：`generate [--note] [--expires-days]` / `list` / `revoke <id>`，支持 `--db` 覆盖 `PRIZM_AUTH_DB_PATH`。
+- `app/main.py` 认证：`@cl.password_auth_callback` 调用 `AuthService.login`，成功返回 `cl.User(identifier=user.id, display_name=user.email)`；`_current_owner_id` 绑定 owner；`on_chat_start` 按 owner 列出/恢复会话；启动时按 `PRIZM_AUTH_DB_PATH` 初始化 `AuthStore`；SMTP 未配置时仅禁用发信入口，登录仍可用。

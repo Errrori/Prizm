@@ -1,0 +1,43 @@
+"""认证与多租户支持：账号存储、邮件发送、注册/激活/重置服务。"""
+
+from prizm.auth.store import (
+    AccountPendingError,
+    AuthError,
+    AuthStore,
+    EmailAlreadyExistsError,
+    InvalidActivationCodeError,
+    InvalidCredentialsError,
+    InvalidEmailError,
+    InvalidInviteError,
+    InvalidResetTokenError,
+    InviteCode,
+    InviteRequiredError,
+    MailCooldownError,
+    MailDailyLimitError,
+    MailQuotaExceededError,
+    MailReservation,
+    User,
+    UserNotFoundError,
+    normalize_email,
+)
+
+__all__ = [
+    "AccountPendingError",
+    "AuthError",
+    "AuthStore",
+    "EmailAlreadyExistsError",
+    "InvalidActivationCodeError",
+    "InvalidCredentialsError",
+    "InvalidEmailError",
+    "InvalidInviteError",
+    "InvalidResetTokenError",
+    "InviteCode",
+    "InviteRequiredError",
+    "MailCooldownError",
+    "MailDailyLimitError",
+    "MailQuotaExceededError",
+    "MailReservation",
+    "User",
+    "UserNotFoundError",
+    "normalize_email",
+]

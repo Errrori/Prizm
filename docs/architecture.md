@@ -295,4 +295,4 @@ Prizm/
 - `prizm.datasource.upload_path.namespaced_upload_path(path, original_name, *, owner_id, session_id, app_root=None)` 把文件移动到 `.files/<owner_id>/<session_id>/`。
 - `prizm.utils.tokens.SqliteUserUsageLedger(path, user_id)` 按用户+日期 upsert；`CombinedUsageLedger(global_ledger, user_ledger, user_budget=...)` 同时检查全局与用户每日额度（`user_budget <= 0` 表示不限该维度）。
 - `scripts/manage_invites.py`：`generate [--note] [--expires-days]` / `list` / `revoke <id>`，支持 `--db` 覆盖 `PRIZM_AUTH_DB_PATH`。
-- `app/main.py` 认证：`@cl.password_auth_callback` 调用 `AuthService.login`，成功返回 `cl.User(identifier=user.id, display_name=user.email)`；`_current_owner_id` 绑定 owner；`on_chat_start` 按 owner 列出/恢复会话；启动时按 `PRIZM_AUTH_DB_PATH` 初始化 `AuthStore`；SMTP 未配置时仅禁用发信入口，登录仍可用。
+- `app/main.py` 认证：`@cl.password_auth_callback` 调用 `AuthService.login`，成功返回 `cl.User(identifier=user.id, display_name=user.email)`；`_current_owner_id` 绑定 owner；`on_chat_start` 按 owner 列出/恢复会话；启动时按 `PRIZM_AUTH_DB_PATH` 初始化 `AuthStore`；SMTP 未配置时仅禁用发信入口，登录仍可用；启用密码登录必须提供 `CHAINLIT_AUTH_SECRET`（Chainlit 会话 JWT 签名密钥，只放 `.env`）。

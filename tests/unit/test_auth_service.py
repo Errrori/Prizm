@@ -176,3 +176,29 @@ def test_sliding_window_limiter_resets_after_window() -> None:
     assert limiter.allow("ip") is False
     clock["now"] = 11.0
     assert limiter.allow("ip") is True
+
+
+def test_auth_routes_are_prioritized_over_catch_all(tmp_path: Path) -> None:
+    from fastapi.responses import HTMLResponse
+
+    service, store, _ = _service(tmp_path)
+    try:
+        app = FastAPI()
+
+        @app.get("/{full_path:path}", response_class=HTMLResponse)
+        async def catch_all(full_path: str) -> str:
+            return "SPA_CATCH_ALL"
+
+        register_auth_routes(
+            app,
+            service_provider=lambda: service,
+            limiter=SlidingWindowLimiter(100, 60),
+        )
+        client = TestClient(app)
+        response = client.get("/register")
+        assert response.status_code == 200
+        assert "SPA_CATCH_ALL" not in response.text
+        assert "注册 Prizm" in response.text
+        assert client.get("/unknown").text == "SPA_CATCH_ALL"
+    finally:
+        store.close()

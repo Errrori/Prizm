@@ -27,7 +27,7 @@ Phase 1/Phase 2 服务器上线验收待执行；461 项单测全绿。
 - 任务 19-1：部署 Phase 1 代码——并发限制、上传上限校验、过期清理、`deploy/` 模板、欢迎页敏感数据提示、上传路径后缀规整
 - 任务 20-1：认证存储与配置底座——`auth/` SQLite（users/invite_codes/verification_codes/mail_usage）、bcrypt、邀请码/激活码/重置令牌、配置项
 - 任务 20-2：DirectMail SMTP 发送、邮件总额度/冷却/每日上限、脱敏日志、`scripts/manage_invites.py`
-- 任务 20-3：Chainlit password auth（需配置 `CHAINLIT_AUTH_SECRET`）、注册/激活/忘记密码/重置 HTML 路由、IP 滑窗限流、登录页敏感数据提示
+- 任务 20-3：Chainlit password auth（需配置 `CHAINLIT_AUTH_SECRET`）、注册/激活/忘记密码/重置 HTML 路由（优先于 Chainlit SPA catch-all）、IP 滑窗限流、登录页敏感数据提示
 - 任务 20-4：多租户隔离——`owner_id` 迁移与会话过滤、归属校验、上传文件按 owner/session 隔离、checkpoint owner 前缀清理（DEBT-033 还清）
 - 任务 20-5：按用户每日 token 配额（`SqliteUserUsageLedger` + `CombinedUsageLedger`）接入 app 与 Docker 默认路径
 

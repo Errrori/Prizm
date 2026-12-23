@@ -222,7 +222,28 @@ def register_auth_routes(
             '<p>密码已重置，请使用新密码登录。</p><p><a href="/">前往登录</a></p>',
         )
 
+    _prioritize_auth_routes(app)
     return rate_limiter
+
+
+_AUTH_PAGE_PATHS = frozenset(
+    {"/register", "/activate", "/forgot-password", "/reset"}
+)
+
+
+def _prioritize_auth_routes(app: FastAPI) -> None:
+    """把认证页面路由移到 Chainlit 前端 catch-all 之前，避免被 SPA 劫持。"""
+    auth_routes = [
+        route
+        for route in app.router.routes
+        if getattr(route, "path", None) in _AUTH_PAGE_PATHS
+    ]
+    other_routes = [
+        route
+        for route in app.router.routes
+        if getattr(route, "path", None) not in _AUTH_PAGE_PATHS
+    ]
+    app.router.routes[:] = auth_routes + other_routes
 
 
 __all__ = [

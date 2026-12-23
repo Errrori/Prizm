@@ -20,6 +20,38 @@ def test_settings_default_to_mock_and_limits() -> None:
     assert settings.sql_timeout_seconds == 30.0
     assert settings.openai_api_key is None
     assert settings.llm_api_base is None
+    assert settings.max_concurrent_analyses == 2
+    assert settings.upload_max_mb == 20
+
+
+def test_settings_read_deployment_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PRIZM_MAX_CONCURRENT_ANALYSES", "3")
+    monkeypatch.setenv("PRIZM_UPLOAD_MAX_MB", "50")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.max_concurrent_analyses == 3
+    assert settings.upload_max_mb == 50
+
+
+@pytest.mark.parametrize(
+    ("env_name", "value"),
+    [
+        ("PRIZM_MAX_CONCURRENT_ANALYSES", "0"),
+        ("PRIZM_MAX_CONCURRENT_ANALYSES", "-1"),
+        ("PRIZM_UPLOAD_MAX_MB", "0"),
+        ("PRIZM_UPLOAD_MAX_MB", "-5"),
+    ],
+)
+def test_settings_reject_invalid_deployment_limits(
+    monkeypatch: pytest.MonkeyPatch,
+    env_name: str,
+    value: str,
+) -> None:
+    monkeypatch.setenv(env_name, value)
+
+    with pytest.raises(ValueError):
+        Settings(_env_file=None)
 
 
 def test_settings_read_prefixed_env(monkeypatch: pytest.MonkeyPatch) -> None:

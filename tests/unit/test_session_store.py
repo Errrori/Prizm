@@ -99,6 +99,40 @@ def test_store_lists_recent_and_prunes_expired(tmp_path: Path) -> None:
     assert remaining is None
 
 
+def test_prune_expired_returns_records_and_referenced_paths(tmp_path: Path) -> None:
+    clock = _Clock()
+    store = SessionStore(tmp_path / "sessions.sqlite3", now=clock)
+    try:
+        store.create_session(
+            _record("old", dataset_path="/tmp/files/old.csv", doc_path="/tmp/files/old.md")
+        )
+        store.append_message("old", role="user", kind="text", content="历史消息")
+        clock.advance(86400 * 20)
+        store.create_session(
+            _record("new", dataset_path="/tmp/files/new.csv", doc_path="/tmp/files/new.md")
+        )
+        store.touch("new")
+
+        referenced = store.referenced_paths()
+        expired = store.prune_expired(ttl_days=15)
+        messages = store.load_messages("old")
+        remaining = store.get_session("new")
+    finally:
+        store.close()
+
+    assert [record.id for record in expired] == ["old"]
+    assert expired[0].dataset_path == "/tmp/files/old.csv"
+    assert expired[0].doc_path == "/tmp/files/old.md"
+    assert set(referenced) == {
+        "/tmp/files/old.csv",
+        "/tmp/files/old.md",
+        "/tmp/files/new.csv",
+        "/tmp/files/new.md",
+    }
+    assert messages == ()
+    assert remaining is not None
+
+
 def test_memory_snapshot_restore() -> None:
     memory = ConversationMemory()
     memory.add(

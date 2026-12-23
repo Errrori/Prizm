@@ -79,6 +79,8 @@ docker run --rm -p 8000:8000 --env-file .env \
 - `.env` 不会打进镜像，key 只在运行时通过 `--env-file` 注入
 - 每日 token 台账落在 `/data/usage.sqlite3`，用 volume 持久化
 - 镜像内置 Noto CJK 字体，图表中文不会显示方框
+- 在线部署限制：`PRIZM_MAX_CONCURRENT_ANALYSES`（默认 2）、`PRIZM_UPLOAD_MAX_MB`（默认 20）
+- `deploy/` 提供容器运行脚本、compose、Nginx、清理与备份脚本、crontab 模板，详见 `docs/deployment.md`
 - 受限网络构建时可覆盖镜像源：
   `docker build --build-arg PYTHON_IMAGE=<python:3.11-slim 镜像> --build-arg PIP_INDEX_URL=<pip 源> -t prizm .`
 

@@ -328,16 +328,39 @@ class SessionStore:
             self._conn.commit()
 
     def prune(self, *, ttl_days: int = 15) -> int:
+        return len(self.prune_expired(ttl_days=ttl_days))
+
+    def prune_expired(self, *, ttl_days: int = 15) -> tuple[SessionRecord, ...]:
+        """删除过期会话并返回被删记录明细（供清理上传文件与 checkpoint）。"""
         if ttl_days < 0:
             raise ValueError("ttl_days 必须是非负整数")
         cutoff = self._now() - ttl_days * 86400
         with self._lock:
-            cursor = self._conn.execute(
-                "DELETE FROM sessions WHERE updated_at < ?",
+            rows = self._conn.execute(
+                "SELECT * FROM sessions WHERE updated_at < ?",
                 (cutoff,),
-            )
-            self._conn.commit()
-            return int(cursor.rowcount or 0)
+            ).fetchall()
+            expired = tuple(_row_to_session(row) for row in rows)
+            if expired:
+                self._conn.execute(
+                    "DELETE FROM sessions WHERE updated_at < ?",
+                    (cutoff,),
+                )
+                self._conn.commit()
+        return expired
+
+    def referenced_paths(self) -> tuple[str, ...]:
+        """存活会话引用的数据集与说明文档路径（去重）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT dataset_path, doc_path FROM sessions"
+            ).fetchall()
+        paths: set[str] = set()
+        for row in rows:
+            for value in (row["dataset_path"], row["doc_path"]):
+                if value:
+                    paths.add(str(value))
+        return tuple(paths)
 
 
 def _row_to_session(row: sqlite3.Row) -> SessionRecord:

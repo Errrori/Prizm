@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypedDict
@@ -139,6 +139,60 @@ def build_sqlite_checkpointer(db_path: str | Path) -> Any:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=30, check_same_thread=False)
     return SqliteSaver(conn, serde=_checkpoint_serde())
+
+
+def delete_session_checkpoints(
+    db_path: str | Path,
+    session_ids: Iterable[str],
+) -> int:
+    """按会话清理 checkpoints/writes（thread_id 为 ``session_id:turn_seq``），返回删除行数。"""
+    # DEBT-035 已还清: 过期会话的 checkpoint 随清理流程一并删除。
+    import sqlite3
+
+    targets = tuple({sid for sid in session_ids if sid})
+    if not targets:
+        return 0
+    path = Path(db_path)
+    if not path.exists():
+        return 0
+    conn = sqlite3.connect(path, timeout=30)
+    deleted = 0
+    try:
+        tables = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        for table in ("writes", "checkpoints"):
+            if table not in tables:
+                continue
+            thread_ids = [
+                str(row[0])
+                for row in conn.execute(
+                    f"SELECT DISTINCT thread_id FROM {table}"
+                ).fetchall()
+            ]
+            matched = [
+                thread_id
+                for thread_id in thread_ids
+                if any(
+                    thread_id == sid or thread_id.startswith(f"{sid}:")
+                    for sid in targets
+                )
+            ]
+            if not matched:
+                continue
+            placeholders = ",".join("?" for _ in matched)
+            cursor = conn.execute(
+                f"DELETE FROM {table} WHERE thread_id IN ({placeholders})",
+                matched,
+            )
+            deleted += int(cursor.rowcount or 0)
+        conn.commit()
+    finally:
+        conn.close()
+    return deleted
 
 
 def _stream_writer() -> Any | None:
@@ -851,6 +905,7 @@ __all__ = [
     "build_sqlite_checkpointer",
     "build_trace_from_state",
     "default_checkpointer",
+    "delete_session_checkpoints",
     "initial_state",
     "repair_failed_from_state",
     "run_analysis_graph",

@@ -36,19 +36,35 @@ from prizm.llm.adapter import LLMError, build_llm
 from prizm.profiling.profiler import format_profile_report
 from prizm.rag.ingest import DictionaryEntry, build_data_dictionary, load_dictionary_file
 from prizm.rag.retriever import DataDictionaryRetriever, DictionaryAnswer, DictionaryQA
+from prizm.session.cleanup import cleanup_expired, default_upload_roots
 from prizm.session.restore import (
     ConnectorSelection,
     connector_from_record,
     snapshot_from_record,
 )
 from prizm.session.store import SessionRecord, SessionStore
+from prizm.utils.limits import (
+    ConcurrencyLimiter,
+    UploadTooLargeError,
+    ensure_upload_size,
+)
 from prizm.utils.tokens import QuotaExceededError, SessionTurnCounter, SqliteUsageLedger
 
 _RESTORE_LIMIT = 5
 _NEW_SESSION = "__new_session__"
+_BUSY_MESSAGE = "当前使用人数较多，请稍后再试。"
+_SENSITIVE_DATA_NOTICE = "请勿上传包含敏感个人信息或商业机密的数据。"
 
 _usage_ledger = SqliteUsageLedger(get_settings().usage_ledger_path)
 _session_store: SessionStore | None = None
+_analysis_limiter: ConcurrencyLimiter | None = None
+
+
+def _get_analysis_limiter(settings: Settings) -> ConcurrencyLimiter:
+    global _analysis_limiter
+    if _analysis_limiter is None:
+        _analysis_limiter = ConcurrencyLimiter(settings.max_concurrent_analyses)
+    return _analysis_limiter
 
 
 def _get_session_store(settings: Settings) -> SessionStore:
@@ -62,8 +78,12 @@ def _get_session_store(settings: Settings) -> SessionStore:
 async def on_chat_start() -> None:
     settings = get_settings()
     store = _get_session_store(settings)
-    # DEBT-035: 会话 TTL 只清理 sessions/messages, 不清理 checkpoints。
-    store.prune(ttl_days=settings.session_ttl_days)
+    cleanup_expired(
+        store=store,
+        ttl_days=settings.session_ttl_days,
+        upload_roots=default_upload_roots(),
+        checkpoint_db_path=settings.checkpoint_db_path,
+    )
     records = store.list_recent(limit=_RESTORE_LIMIT, ttl_days=settings.session_ttl_days)
     if records:
         selected = await _ask_restore(records)
@@ -81,7 +101,8 @@ async def _start_new_session(settings: Settings, store: SessionStore) -> None:
     files = await cl.AskFileMessage(
         content=(
             "请上传一个数据文件（CSV / Excel .xlsx / SQLite），"
-            "可选同时上传 .md/.txt 数据说明文档。"
+            "可选同时上传 .md/.txt 数据说明文档。\n"
+            f"{_SENSITIVE_DATA_NOTICE}"
         ),
         accept={
             "text/csv": [".csv"],
@@ -91,7 +112,7 @@ async def _start_new_session(settings: Settings, store: SessionStore) -> None:
             "text/plain": [".txt"],
         },
         max_files=2,
-        max_size_mb=50,
+        max_size_mb=settings.upload_max_mb,
     ).send()
     if not files:
         await cl.Message(content="未收到文件，已取消。").send()
@@ -121,6 +142,14 @@ async def _start_new_session(settings: Settings, store: SessionStore) -> None:
     doc_file = doc_files[0] if doc_files else None
     if doc_file is not None and doc_file.path is None:
         await cl.Message(content="数据说明文档尚未落地到本地，无法读取。").send()
+        return
+
+    try:
+        ensure_upload_size(uploaded.path, settings.upload_max_mb)
+        if doc_file is not None and doc_file.path is not None:
+            ensure_upload_size(doc_file.path, settings.upload_max_mb)
+    except UploadTooLargeError as exc:
+        await cl.Message(content=str(exc)).send()
         return
 
     try:
@@ -389,7 +418,14 @@ async def _continue_after_restore(
     store: SessionStore,
     session_id: str,
 ) -> None:
-    await _resolve_clarifications(pending, orchestrator, turns, store, session_id)
+    limiter = _get_analysis_limiter(get_settings())
+    if not limiter.try_acquire():
+        await cl.Message(content=_BUSY_MESSAGE).send()
+        return
+    try:
+        await _resolve_clarifications(pending, orchestrator, turns, store, session_id)
+    finally:
+        limiter.release()
 
 
 async def _resolve_clarifications(
@@ -573,22 +609,29 @@ async def on_message(message: cl.Message) -> None:
     if turns is None:
         turns = SessionTurnCounter(settings.session_turn_limit)
         cl.user_session.set("turns", turns)
-    pending = orchestrator.pending_clarification
-    if pending is not None:
-        await cl.Message(content="请先完成上一次分析的口径确认。").send()
-        await _resolve_clarifications(pending, orchestrator, turns, store, session_id)
+    limiter = _get_analysis_limiter(settings)
+    if not limiter.try_acquire():
+        await cl.Message(content=_BUSY_MESSAGE).send()
         return
-    if not turns.try_consume():
-        await cl.Message(
-            content=(f"本会话提问次数已达上限（{turns.limit} 次），请开启新会话后再试。")
-        ).send()
-        return
+    try:
+        pending = orchestrator.pending_clarification
+        if pending is not None:
+            await cl.Message(content="请先完成上一次分析的口径确认。").send()
+            await _resolve_clarifications(pending, orchestrator, turns, store, session_id)
+            return
+        if not turns.try_consume():
+            await cl.Message(
+                content=(f"本会话提问次数已达上限（{turns.limit} 次），请开启新会话后再试。")
+            ).send()
+            return
 
-    store.append_message(
-        session_id, role="user", kind="text", content=message.content
-    )
-    _persist_state(store, session_id, orchestrator, turns.used)
-    await _handle_message_result(message, orchestrator, turns, store, session_id)
+        store.append_message(
+            session_id, role="user", kind="text", content=message.content
+        )
+        _persist_state(store, session_id, orchestrator, turns.used)
+        await _handle_message_result(message, orchestrator, turns, store, session_id)
+    finally:
+        limiter.release()
 
 
 

@@ -179,6 +179,13 @@ flowchart TD
 - **代价**：`JsonOutputParser` 基于宽松解析，极端畸形 JSON 可能被接受；业务层仍保留各模块语义校验（SQL 非空、拒答 category 合法、未知 code 过滤）。
 - **重估条件**：需要更强约束或 provider 统一支持结构化输出、或要做 PromptTemplate 化时，再评估 `with_structured_output` 与模板迁移。
 
+### ADR-0014 在线部署限制包与过期清理
+- **决策**：新增 `utils/limits.py`（`ConcurrencyLimiter` 满时立即拒绝不排队、`ensure_upload_size` 超限抛 `UploadTooLargeError`）与 `session/cleanup.py`（`cleanup_expired` 清理过期会话、仅上传根目录内且未被存活会话引用的文件、对应 checkpoint；`main()` 可供 cron 调用）；`SessionStore.prune_expired` 返回被删记录明细、`referenced_paths` 返回存活会话引用路径，`prune` 保持返回 int 兼容；`agent/graph.py` 新增 `delete_session_checkpoints`（精确匹配 `session_id` 或 `session_id:*`）；配置新增 `PRIZM_MAX_CONCURRENT_ANALYSES`（默认 2）、`PRIZM_UPLOAD_MAX_MB`（默认 20）。`app/main.py` 在分析入口（提问/澄清恢复）加并发限制、上传落地后再次校验大小、`on_chat_start` 启动清理、上传提示与欢迎页加“请勿上传敏感数据”。
+- **理由**：2 核 2 GiB 轻量服务器需限制并发与上传保护内存；过期会话文件与 checkpoint 长期累积会占满磁盘；不删除上传目录外路径避免误删系统文件。
+- **被否**：沿用无限并发/50MB 前端上限——在线易被大文件或并发拖垮；清理时不校验目录边界——有误删风险；按 `LIKE 'sid%'` 删 checkpoint——会误删前缀相同会话。
+- **代价**：并发限制为进程内单实例计数，不支持多副本；清理只处理过期会话引用的文件，上传目录中未被任何会话引用的残留文件暂不回收。
+- **重估条件**：多副本部署、或上传目录出现无主残留文件需回收时。
+
 ## 6. 不变量（不可违背）
 
 - **密钥**：仅来自环境变量，只存内存；不落盘、不打日志、不进仓库。
@@ -226,9 +233,10 @@ Prizm/
 │  ├─ agent/                 # orchestrator / graph（LangGraph 编排）/ results / clarify / refusal / planner / repair / memory / trace / composer / prompts
 │  ├─ sandbox/               # policy / executor / runner（pandas 兜底）
 │  ├─ rag/                   # index / retriever / langchain_retriever / ingest
-│  ├─ session/               # store（会话/消息 SQLite）/ restore（重建 connector 与快照）
+│  ├─ session/               # store（会话/消息 SQLite）/ restore（重建 connector 与快照）/ cleanup（过期清理）
 │  ├─ viz/charts.py          # chart spec → matplotlib PNG
-│  └─ utils/                 # logging / tokens（额度）
+│  └─ utils/                 # logging / tokens（额度）/ limits（并发与上传限制）
+├─ deploy/                   # Nginx / 容器 / compose / 清理 / 备份 / crontab 模板
 ├─ tests/{unit,integration,fixtures}
 ├─ eval/{datasets,build_tasks.py,run_eval.py,run_clarify.py,run_rag.py,anomaly_expectations.json,tasks.jsonl,rag_tasks.jsonl,metrics.py}
 └─ scripts/gen_data_dict.py
@@ -265,3 +273,8 @@ Prizm/
 - `prizm.agent.results`：`Answer`、`Clarification`、`format_result_table`；从 `orchestrator` 拆出以避免与 `graph` 循环依赖，`orchestrator` 继续 re-export 保持旧导入路径可用。
 - `prizm.session.store`：`SessionRecord(id, dataset_path, dataset_name, dataset_kind, source_label, *, sheet_name, table_name, doc_path, doc_name, turn_count, memory, policies, policy_questions, last_question, pending, checkpoint_thread_id, instance_id, turn_seq)`、`SessionMessage(id, session_id, seq, role, kind, content, created_at)`、`SessionStore(path)`（SQLite，线程安全）：`create_session / get_session / list_recent(limit, ttl_days) / save_state / append_message / load_messages / touch / delete_session / prune`。只存摘要、SQL 与渲染后的消息文本，不存全量 DataFrame。
 - `prizm.session.restore`：`ConnectorSelection(connector, source_label, kind, sheet_name, table_name)`、`connector_from_record(record)` 按 CSV/xlsx/sqlite 重建 connector、`snapshot_from_record(record)` 转成 `Orchestrator.restore` 快照。
+- `prizm.utils.limits`：`ConcurrencyLimiter(limit)`（`try_acquire` 满时立即返回 False、`release`、`in_use/available/limit`，支持 `with`）、`UploadTooLargeError`、`ensure_upload_size(path, max_mb) -> int` 超限抛 `UploadTooLargeError`；配置新增 `Settings.max_concurrent_analyses`（`PRIZM_MAX_CONCURRENT_ANALYSES`，默认 2，≥1）与 `Settings.upload_max_mb`（`PRIZM_UPLOAD_MAX_MB`，默认 20，≥1）。
+- `prizm.session.store` 新增：`prune_expired(ttl_days) -> tuple[SessionRecord, ...]`（删除过期会话并返回明细，`prune` 仍返回删除数量）、`referenced_paths() -> tuple[str, ...]`（存活会话的数据集与说明文档路径）。
+- `prizm.session.cleanup`：`CleanupResult(deleted_sessions, deleted_files, deleted_checkpoints)`、`cleanup_expired(store, ttl_days, upload_roots=None, checkpoint_db_path=None)`（只删上传根目录内且未被存活会话引用的文件，目录外不删；按过期会话清理 checkpoint）、`default_upload_roots(app_root=None)`（默认 `CHAINLIT_APP_ROOT` 或 cwd 下 `.files`）、`main()`（`python -m prizm.session.cleanup` 供 cron 调用）。
+- `prizm.agent.graph.delete_session_checkpoints(db_path, session_ids) -> int`：按 `session_id` 或 `session_id:*` 精确清理 `checkpoints`/`writes` 表行。
+- `app/main.py` 在线限制：分析入口（提问与恢复后的澄清流程）用全局 `ConcurrencyLimiter`，满时提示“当前使用人数较多，请稍后再试”；`on_chat_start` 调用 `cleanup_expired`；上传后再次校验数据文件与说明文档大小（超限提示并拒绝）；上传提示与 `chainlit.md` 含“请勿上传敏感数据”提示。

@@ -1,0 +1,5 @@
+# 建议 crontab（sudo crontab -e 添加；脚本路径按实际仓库位置调整）
+# 每天 03:00 清理过期会话/文件/checkpoint
+0 3 * * * /home/admin/Prizm/deploy/cleanup.sh >> /var/log/prizm-cleanup.log 2>&1
+# 每天 04:00 备份 /data 卷，保留 7 份
+0 4 * * * /home/admin/Prizm/deploy/backup.sh >> /var/log/prizm-backup.log 2>&1

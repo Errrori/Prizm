@@ -97,18 +97,20 @@ Docker 容器 prizm（单进程）
 
 ## 5. 要改动的模块
 
-### 5.1 Phase 1：限制包 + 清理（已确认）
+### 5.1 Phase 1：限制包 + 清理（已实施）
 
 | 文件 | 改动 |
 |---|---|
-| `src/prizm/config.py` | 新增 `PRIZM_MAX_CONCURRENT_ANALYSES`（默认 2）、`PRIZM_UPLOAD_MAX_MB`（默认 20），并校验非负/正整数 |
-| `app/main.py` | 重操作加全局 `asyncio.Semaphore`；上传落地后校验文件大小；启动时调用清理；超限返回友好提示；欢迎页“请勿上传敏感数据”提示 |
-| `src/prizm/session/store.py` | 过期清理返回被删会话的文件路径与 checkpoint thread 信息；保持现有 `prune` 兼容 |
-| `src/prizm/session/cleanup.py`（新增） | 清理过期会话在 Chainlit 上传目录内且未被其他会话引用的文件；清理对应 checkpoint；提供可独立调用的清理入口 |
-| `src/prizm/agent/graph.py` | 新增按会话/thread 清理 `checkpoints.sqlite3` 的 helper（thread 格式 `session_id:turn_seq`） |
-| `tests/` | 配置校验、上传超限、并发限制、清理规则（过期删/活跃留/目录外不删）、checkpoint 清理测试 |
-| `docs/architecture.md`、`docs/progress.md`、`docs/debts.md`、`README.md`、`.env.example` | 同步接口、部署说明、进度与债务状态（清理完成后更新 DEBT-035） |
-| `deploy/`（新增） | Nginx 配置示例（TLS、HSTS、限流、25m、WebSocket、Basic Auth）、容器运行/compose 模板、备份与清理脚本 |
+| `src/prizm/config.py` | 新增 `PRIZM_MAX_CONCURRENT_ANALYSES`（默认 2，≥1）、`PRIZM_UPLOAD_MAX_MB`（默认 20，≥1），并校验 |
+| `src/prizm/utils/limits.py`（新增） | `ConcurrencyLimiter`（满时立即拒绝、不排队）、`ensure_upload_size` 与 `UploadTooLargeError` |
+| `app/main.py` | 分析入口用全局 `ConcurrencyLimiter` 限制并发，超限提示“当前使用人数较多，请稍后再试”；上传落地后校验大小（链式前端上限同步取配置）；启动时调用清理；上传提示与欢迎页“请勿上传敏感数据”提示 |
+| `src/prizm/session/store.py` | `prune_expired` 返回被删会话明细、`referenced_paths` 返回存活会话引用路径；保留 `prune` 兼容 |
+| `src/prizm/session/cleanup.py`（新增） | `cleanup_expired` 清理过期会话、上传目录内且未被存活会话引用的文件、对应 checkpoint；`main()` 可独立调用（`python -m prizm.session.cleanup`） |
+| `src/prizm/agent/graph.py` | 新增 `delete_session_checkpoints(db_path, session_ids)`（精确匹配 `session_id` 或 `session_id:*`，thread 格式 `session_id:turn_seq`） |
+| `chainlit.md` | 欢迎页使用说明 + “请勿上传敏感数据”隐私提示 |
+| `tests/` | 配置校验、上传超限、并发限制、清理规则（过期删/活跃留/目录外不删）、checkpoint 清理（不误删前缀相同会话）测试 |
+| `docs/architecture.md`、`docs/progress.md`、`docs/debts.md`、`README.md`、`.env.example` | 同步接口、部署说明、进度与债务状态（DEBT-035 已还清） |
+| `deploy/`（新增） | Nginx 配置示例、`docker-run.sh`、`compose.yaml`、`cleanup.sh`、`backup.sh`、`crontab.example`（清理/备份模板） |
 
 清理规则要点：
 
@@ -133,13 +135,13 @@ Docker 容器 prizm（单进程）
 | `src/prizm/session/cleanup.py` | 按用户归属清理文件、会话、checkpoint（或按 TTL 全量清理并校验归属） |
 | `src/prizm/agent/graph.py` | checkpoint thread 命名空间与用户/会话绑定 |
 | `src/prizm/utils/tokens.py` | 配额扩展为“全局 + 每用户每日”（`user_ledger` 按 user+日期 upsert） |
-| `tests/` | 注册需邀请码、邀请码一次性与过期、激活码校验/过期/重试上限、密码重置令牌一次性、邮件配额日/月上限与冷却、越权测试：A 不能列出、恢复、删除、追问 B 的会话和数据 |
+| `tests/` | 注册需邀请码、邀请码一次性与过期、激活码校验/过期/重试上限、密码重置令牌一次性、邮件总额度上限与冷却、越权测试：A 不能列出、恢复、删除、追问 B 的会话和数据 |
 
 认证流程要点：
 
 - 注册：邮箱 + 密码 + 邀请码 → 校验邀请码（存在、未用、未过期）→ 创建 `pending` 用户并原子消耗邀请码 → 生成 6 位激活码（15 分钟有效，最多 5 次尝试）发邮件 → 激活后置 `active`。
 - 激活码/重置码只存哈希；重置链接 token 一次性、30 分钟有效，重置后使该用户全部旧重置令牌失效。
-- 登录：仅 `active` 用户可登录；失败提示不区分“邮箱不存在/密码错误”；密码长度与复杂度最小校验；bcrypt 哈希。
+- 登录：仅 `active` 用户可登录；失败提示不区分“邮箱不存在/密码错误”；密码最小长度 8 位；bcrypt 哈希。
 - 密码找回：输入邮箱 → 仅当邮箱已注册且 `active` 时发送重置邮件（对未注册邮箱也返回相同成功提示，防枚举），受邮件配额与冷却约束。
 - 旧数据迁移：Phase 2 上线前清空 `/data` 的测试会话、上传文件、checkpoint（已确认，不需要迁移归属）。
 
@@ -176,18 +178,18 @@ Docker 容器 prizm（单进程）
 
 ## 7. 分阶段实施与验收
 
-### Phase 0：服务器准备（无代码；待完成）
+### Phase 0：服务器准备（无代码；已完成）
 
 - 配置 2GiB swap、确认防火墙（仅 80/443 + 受限 SSH）；
 - 域名 `prizm-agent.online` DNS A 记录指向服务器公网 IP；
 - 安装 Nginx、配置 Let's Encrypt 证书、Basic Auth、反向代理；
 - 验收：`free -h` 显示 swap；`https://prizm-agent.online` 可访问；HTTP 自动跳转 HTTPS；8000 不对外暴露；证书自动续期任务存在。
 
-### Phase 1：限制包 + 清理 + Demo 上线（已确认）
+### Phase 1：限制包 + 清理 + Demo 上线（代码已完成，待服务器更新验收）
 
-- 按第 5.1 节改代码、补 pytest、更新文档、全量测试全绿；
+- 按第 5.1 节改代码、补 pytest、更新文档、全量测试全绿（已通过，见 progress.md）；
 - 配置 `.env`（`openai/qwen3.8-flash`、`PRIZM_LLM_API_BASE`、`OPENAI_API_KEY`、第 4.1/4.2 节参数）；
-- 构建镜像并启动容器；配置 Nginx/Basic Auth/HTTPS；配置定时清理与备份；
+- 服务器 `git pull` → 重建镜像与容器；更新 `/data/chainlit.md`；按 `deploy/crontab.example` 配置每天 03:00 清理、04:00 备份（保留 7 份）；重新加载 Nginx 配置；
 - 验收：上传/问答/澄清正常；额度耗尽提示；并发已满提示；上传超限拒绝；清理后过期文件与 checkpoint 被删除、活跃会话保留；重启后数据可恢复；图表中文正常显示。
 
 ### Phase 2：邮箱登录 + 多租户（方案已确认，Phase 1 上线后立即实施）
@@ -200,19 +202,28 @@ Docker 容器 prizm（单进程）
 
 - 按需实施 BYOK、CI/CD、加密、审计和高级防护。
 
-## 8. 待确认事项
+## 8. 已确认事项与剩余待办
 
-已确认：Phase 2 上线后移除 Basic Auth；Phase 1 上线后立即做 Phase 2；暂不配 `glm-4-flashx` 备用模型；邮件按**总次数**限流（总额度 2000 封不重置）。
+已确认（全部拍板）：
 
-待确认/待你操作：
+- Phase 0 服务器、Nginx、HTTPS、Basic Auth 已完成；Phase 2 上线后移除 Basic Auth；Phase 1 上线后立即做 Phase 2。
+- 模型 `openai/qwen3.8-flash`（DashScope OpenAI 兼容端点）；暂不配 `glm-4-flashx` 备用模型。
+- 邮件按**总次数**限流（总额度 2000 封不重置），默认 `PRIZM_MAIL_TOTAL_LIMIT=1800`（留 200 封余量）。
+- 定时任务：每天 03:00 清理过期会话/文件/checkpoint，04:00 备份 `/data` 卷并保留 7 份。
+- 认证默认值：激活码 6 位数字/15 分钟/最多试 5 次；重置令牌 30 分钟一次性；同一邮箱 60 秒冷却、每日最多 5 封；密码最小长度 8 位；bcrypt。
+- DEBT-034 会话库明文：Phase 2 上线后先接受现状（访问控制 + 权限保护 `/data`），后续再评估加密，记为已知风险。
+- Phase 3（BYOK、CI/CD、会话库加密、审计、监控告警）暂不做。
+- DirectMail 控制台：域名验证与发信地址已配置，SMTP 密码待 Phase 2 写入服务器 `.env`。
 
-1. **DirectMail 控制台配置**（你操作，见下方“DirectMail 操作步骤”）：域名验证与 SPF/DKIM/DMARC、创建发信地址、生成 SMTP 密码；完成后告知发信地址，SMTP 密码上线时再放服务器 `.env`。
-2. **邮件总次数上限默认值**：`PRIZM_MAIL_TOTAL_LIMIT=1800`（2000 中留 200 余量）是否接受。
-3. **Phase 1 开始时间**：方案是否批准、何时开始改代码。
+剩余待办（Phase 1 上线操作）：
 
-### DirectMail 操作步骤（你需要做的）
+1. 服务器执行 `git pull` 后重建镜像与容器（见 progress.md 关键入口 / deploy/docker-run.sh）。
+2. 把新欢迎页说明复制进数据卷：`docker cp ~/Prizm/chainlit.md prizm:/data/chainlit.md`。
+3. 配置 cron（`deploy/crontab.example`）并确认挂载的 Nginx 配置未破坏 Basic Auth。
+4. 做 Phase 1 验收（并发/上传超限/清理/备份/重启恢复/图表中文）。
+
+### DirectMail 操作步骤（已完成）
 
 1. 登录阿里云控制台 → 产品与服务 → 邮件推送 DirectMail（确认已开通）。
 2. 左侧「发信域名」→ 添加域名 `prizm-agent.online` → 按页面提示到域名 DNS 解析控制台添加所需的 TXT 验证记录、MX、SPF、DKIM（及建议的 DMARC）记录 → 回到 DirectMail 点击验证，确认域名状态为“已验证”。
 3. 左侧「发信地址」→ 新建发信地址（如 `noreply@prizm-agent.online`），类型选触发邮件/事务性邮件 → 设置 SMTP 密码（保存好，稍后只写进服务器 `.env`，不要发在公开渠道/进仓库）。
-4. 完成后告诉我：发信地址、域名是否已验证；SMTP 密码等上线时再放到服务器 `.env`。

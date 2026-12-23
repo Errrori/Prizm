@@ -63,6 +63,16 @@ class Settings(BaseSettings):
         ge=0,
         validation_alias="PRIZM_SESSION_TTL_DAYS",
     )
+    max_concurrent_analyses: int = Field(
+        default=2,
+        ge=1,
+        validation_alias="PRIZM_MAX_CONCURRENT_ANALYSES",
+    )
+    upload_max_mb: int = Field(
+        default=20,
+        ge=1,
+        validation_alias="PRIZM_UPLOAD_MAX_MB",
+    )
 
     openai_api_key: str | None = Field(default=None, validation_alias="OPENAI_API_KEY")
     dashscope_api_key: str | None = Field(default=None, validation_alias="DASHSCOPE_API_KEY")

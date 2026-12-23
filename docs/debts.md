@@ -317,15 +317,16 @@
 - 涉及文件：src/prizm/session/store.py, src/prizm/agent/graph.py
 - 登记日期：2026-12-07
 - 还清记录：—
+- 追加记录：2026-12-23 部署方案已确认：Phase 2 上线后先接受明文现状，以访问控制与服务器 `/data` 权限（600/仅本机）保护，后续再评估加密。
 
 ### DEBT-035 会话 TTL 不清理 LangGraph checkpoint
-- 状态：未还
+- 状态：已还清
 - 现状：`SessionStore.prune` 只删除过期 `sessions` 与 `messages`，`checkpoints.sqlite3` 中的旧 thread/checkpoint 不会随会话过期删除，长期运行会持续增长。
 - 为什么简化：先保证重启恢复可用，未引入 checkpoint 按 thread 清理与数据库压缩逻辑。
 - 触发条件：长期在线运行、磁盘占用明显增长，或对外部署前。
-- 涉及文件：app/main.py, src/prizm/agent/graph.py, src/prizm/session/store.py
+- 涉及文件：app/main.py, src/prizm/agent/graph.py, src/prizm/session/store.py, src/prizm/session/cleanup.py
 - 登记日期：2026-12-07
-- 还清记录：—
+- 还清记录：2026-12-23 任务 19-1：新增 `session/cleanup.py` 的 `cleanup_expired`（启动与独立入口调用），`graph.delete_session_checkpoints` 按 `session_id` / `session_id:*` 精确删除 `checkpoints`/`writes` 行并同时清理过期会话上传目录内未被引用文件；`SessionStore.prune_expired` 返回被删明细；新增单测覆盖清理规则与前缀防误删。commit 见本任务 git log。
 
 
 

@@ -277,4 +277,5 @@ Prizm/
 - `prizm.session.store` 新增：`prune_expired(ttl_days) -> tuple[SessionRecord, ...]`（删除过期会话并返回明细，`prune` 仍返回删除数量）、`referenced_paths() -> tuple[str, ...]`（存活会话的数据集与说明文档路径）。
 - `prizm.session.cleanup`：`CleanupResult(deleted_sessions, deleted_files, deleted_checkpoints)`、`cleanup_expired(store, ttl_days, upload_roots=None, checkpoint_db_path=None)`（只删上传根目录内且未被存活会话引用的文件，目录外不删；按过期会话清理 checkpoint）、`default_upload_roots(app_root=None)`（默认 `CHAINLIT_APP_ROOT` 或 cwd 下 `.files`）、`main()`（`python -m prizm.session.cleanup` 供 cron 调用）。
 - `prizm.agent.graph.delete_session_checkpoints(db_path, session_ids) -> int`：按 `session_id` 或 `session_id:*` 精确清理 `checkpoints`/`writes` 表行。
+- `prizm.datasource.upload_path.normalize_upload_path(path, original_name) -> Path`：按原始文件名后缀补正/纠正 Chainlit 落地文件（`mimetypes.guess_extension` 对部分 xlsx 返回空导致 UUID 文件无后缀），未知后缀不改名；上传时数据文件与说明文档均规整后再构建 connector 与写入 `SessionRecord.dataset_path/doc_path`。
 - `app/main.py` 在线限制：分析入口（提问与恢复后的澄清流程）用全局 `ConcurrencyLimiter`，满时提示“当前使用人数较多，请稍后再试”；`on_chat_start` 调用 `cleanup_expired`；上传后再次校验数据文件与说明文档大小（超限提示并拒绝）；上传提示与 `chainlit.md` 含“请勿上传敏感数据”提示。

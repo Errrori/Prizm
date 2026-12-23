@@ -31,6 +31,7 @@ from prizm.datasource.base import BaseConnector
 from prizm.datasource.csv_connector import CsvConnector
 from prizm.datasource.excel_connector import ExcelConnector, list_excel_sheets
 from prizm.datasource.sqlite_connector import SqliteConnector, list_sqlite_tables
+from prizm.datasource.upload_path import normalize_upload_path
 from prizm.engine.duckdb_engine import DuckDBEngine, QueryTimeoutError
 from prizm.llm.adapter import LLMError, build_llm
 from prizm.profiling.profiler import format_profile_report
@@ -153,7 +154,18 @@ async def _start_new_session(settings: Settings, store: SessionStore) -> None:
         return
 
     try:
-        selection = await _build_connector(uploaded)
+        data_path = normalize_upload_path(uploaded.path, uploaded.name)
+        doc_path = (
+            normalize_upload_path(doc_file.path, doc_file.name)
+            if doc_file is not None and doc_file.path is not None
+            else None
+        )
+    except OSError as exc:
+        await cl.Message(content=f"读取数据源失败：{exc}").send()
+        return
+
+    try:
+        selection = await _build_connector(uploaded, path=data_path)
     except (OSError, ValueError) as exc:
         await cl.Message(content=f"读取数据源失败：{exc}").send()
         return
@@ -161,7 +173,7 @@ async def _start_new_session(settings: Settings, store: SessionStore) -> None:
         await cl.Message(content="未选择数据表，已取消。").send()
         return
 
-    doc_entries = _load_doc_entries(doc_file)
+    doc_entries = _load_doc_entries(doc_file, path=doc_path)
     if doc_entries is None:
         await cl.Message(content="读取数据说明文档失败，请重试。").send()
         return
@@ -181,13 +193,13 @@ async def _start_new_session(settings: Settings, store: SessionStore) -> None:
 
     record = SessionRecord(
         id=session_id,
-        dataset_path=str(uploaded.path),
+        dataset_path=str(data_path),
         dataset_name=uploaded.name,
         dataset_kind=selection.kind,
         source_label=selection.source_label,
         sheet_name=selection.sheet_name,
         table_name=selection.table_name,
-        doc_path=str(doc_file.path) if doc_file is not None else None,
+        doc_path=str(doc_path) if doc_path is not None else None,
         doc_name=doc_file.name if doc_file is not None else None,
     )
     store.create_session(record)
@@ -326,13 +338,18 @@ def _profile_content(
     )
 
 
-def _load_doc_entries(doc_file: Any | None) -> tuple[DictionaryEntry, ...] | None:
+def _load_doc_entries(
+    doc_file: Any | None,
+    *,
+    path: Path | None = None,
+) -> tuple[DictionaryEntry, ...] | None:
     if doc_file is None:
         return ()
-    if doc_file.path is None:
+    target = path or doc_file.path
+    if target is None:
         return None
     try:
-        return load_dictionary_file(doc_file.path, source=doc_file.name)
+        return load_dictionary_file(target, source=doc_file.name)
     except (OSError, ValueError):
         return None
 
@@ -635,11 +652,16 @@ async def on_message(message: cl.Message) -> None:
 
 
 
-async def _build_connector(uploaded: Any) -> ConnectorSelection | None:
+async def _build_connector(
+    uploaded: Any,
+    *,
+    path: str | Path | None = None,
+) -> ConnectorSelection | None:
     """按后缀构建 connector；Excel 多 sheet / SQLite 多表时让用户选择。"""
-    if uploaded.path is None:
+    target = path or uploaded.path
+    if target is None:
         raise ValueError("文件尚未落地到本地，无法读取")
-    path = uploaded.path
+    path = target
     name = uploaded.name
     lower = name.lower()
 

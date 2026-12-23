@@ -12,7 +12,7 @@
 ## 当前阶段
 MVP、150 题评测集、流式反馈、真实模型全量复跑、LangGraph 主链路、P0 拒答门禁、
 会话持久化、LLM 结构化输出统一、部署 Phase 0（服务器/Nginx/HTTPS/Basic Auth）
-与 Phase 1 代码（限制包 + 过期清理）已完成；429 项单测全绿。
+与 Phase 1 代码（限制包 + 过期清理 + 上传路径后缀规整）已完成；433 项单测全绿。
 
 ## 已完成
 - 任务 0-1/0-2：项目骨架、评测 JSONL/指标、10 题最小评测集
@@ -29,7 +29,7 @@ MVP、150 题评测集、流式反馈、真实模型全量复跑、LangGraph 主
 - 任务 16-1：P0 拒答机制——四类拒答、确定性 precheck + LLMScopeJudge 失败放行、图节点 refusal_check、字典无命中转拒答、UI/eval 分支与 trace refused
 - 任务 17-1：会话持久化——SQLite sessions/messages 表、SqliteSaver checkpointer、启动恢复最近 5 个会话、回放历史消息、恢复未完成澄清
 - 任务 18-1：LLM 结构化输出统一——planner/clarify/refusal 复用 `llm/parsing`（JsonOutputParser 抽取 + Pydantic 校验），返回结构、prompt 与 LLMAdapter 协议不变
-- 任务 19-1：部署 Phase 1 代码——并发限制 `ConcurrencyLimiter`、上传上限校验、过期会话/上传文件/checkpoint 清理（DEBT-035 还清）、`deploy/` 模板、欢迎页敏感数据提示
+- 任务 19-1：部署 Phase 1 代码——并发限制 `ConcurrencyLimiter`、上传上限校验、过期会话/上传文件/checkpoint 清理（DEBT-035 还清）、`deploy/` 模板、欢迎页敏感数据提示、上传落地路径按原始文件名补正后缀（修复图片 xlsx 被 Chainlit 存成无后缀 UUID 的误判）
 
 ## 进行中
 - 无
@@ -51,7 +51,7 @@ MVP、150 题评测集、流式反馈、真实模型全量复跑、LangGraph 主
 ## 关键入口
 - 需求：docs/requirements.md ｜ 架构：docs/architecture.md ｜ 部署：docs/deployment.md
 - 技术债：docs/debts.md ｜ 待办：docs/backlog.md
-- 测试：`uv run pytest`（本机 `.venv\Scripts\python.exe -m pytest`，当前 429 项）｜ 启动：`uv run chainlit run app/main.py`
+- 测试：`uv run pytest`（本机 `.venv\Scripts\python.exe -m pytest`，当前 433 项）｜ 启动：`uv run chainlit run app/main.py`
 - 容器：`bash deploy/docker-run.sh`（或文档里的 `docker run`）
 - 部署配置：`deploy/`（nginx / compose / cleanup.sh / backup.sh / crontab.example）
 - 会话持久化：`PRIZM_SESSION_DB_PATH`、`PRIZM_CHECKPOINT_DB_PATH`、`PRIZM_SESSION_TTL_DAYS`

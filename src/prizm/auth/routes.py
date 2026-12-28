@@ -5,15 +5,17 @@ from __future__ import annotations
 from collections.abc import Callable
 from html import escape
 
-from fastapi import FastAPI, Form, Request
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, Form, Request, Response
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 from prizm.auth.mailer import MailConfigError
 from prizm.auth.ratelimit import SlidingWindowLimiter
 from prizm.auth.security import PasswordValidationError
 from prizm.auth.service import AuthService, MailNotConfiguredError
 from prizm.auth.store import (
+    AccountPendingError,
     AuthError,
+    EmailAlreadyExistsError,
     InvalidActivationCodeError,
     InvalidEmailError,
     InvalidInviteError,
@@ -22,14 +24,17 @@ from prizm.auth.store import (
     MailCooldownError,
     MailDailyLimitError,
     MailQuotaExceededError,
+    User,
 )
 
 SENSITIVE_DATA_NOTICE = "请勿上传包含敏感个人信息或商业机密的数据。"
 
 ServiceProvider = Callable[[], AuthService]
+LoginHandler = Callable[[Request, User], Response]
 
 _RESET_SUCCESS = "如果该邮箱已注册且已激活，我们已发送重置邮件，请查收。"
 _REGISTER_SUCCESS = "注册成功，请查收激活邮件并前往激活页面完成激活。"
+_RESEND_SUCCESS = "如果该邮箱存在待激活账号，我们已重新发送激活码，请查收。"
 
 
 def _page(title: str, body: str) -> HTMLResponse:
@@ -47,10 +52,43 @@ def _page(title: str, body: str) -> HTMLResponse:
     return HTMLResponse(html)
 
 
-def _error_page(title: str, message: str, *, status_code: int = 400) -> HTMLResponse:
-    response = _page(title, f'<p style="color:#b00020;">{escape(message)}</p>')
+def _error_page(
+    title: str,
+    message: str,
+    *,
+    status_code: int = 400,
+    links: str = "",
+) -> HTMLResponse:
+    body = f'<p style="color:#b00020;">{escape(message)}</p>'
+    if links:
+        body += f"<p>{links}</p>"
+    response = _page(title, body)
     response.status_code = status_code
     return response
+
+
+def _login_page(message: str = "", *, pending: bool = False) -> HTMLResponse:
+    notice = ""
+    if message:
+        notice = f'<p style="color:#b00020;">{escape(message)}</p>'
+        if pending:
+            notice += (
+                '<p><a href="/activate">前往激活</a>'
+                " · 未收到激活码可在激活页重新发送</p>"
+            )
+    body = f"""{notice}
+<form method="post" action="/login">
+<p><label>邮箱<br><input name="email" type="email" required style="width:100%"></label></p>
+<p><label>密码<br><input name="password" type="password" required></label></p>
+<p><button type="submit">登录</button></p>
+</form>
+<p>
+<a href="/register">没有账号？去注册</a> ·
+<a href="/activate">已有激活码？去激活</a> ·
+<a href="/forgot-password">忘记密码</a>
+</p>
+"""
+    return _page("登录 Prizm", body)
 
 
 def _client_key(request: Request) -> str:
@@ -64,6 +102,7 @@ def register_auth_routes(
     *,
     service_provider: ServiceProvider,
     limiter: SlidingWindowLimiter | None = None,
+    login_handler: LoginHandler | None = None,
 ) -> SlidingWindowLimiter:
     rate_limiter = limiter or SlidingWindowLimiter(20, 60)
 
@@ -72,6 +111,30 @@ def register_auth_routes(
 
     def _too_many() -> HTMLResponse:
         return _error_page("请求过于频繁", "请稍后再试。", status_code=429)
+
+    @app.get("/login", response_class=HTMLResponse)
+    async def login_page() -> HTMLResponse:
+        return _login_page()
+
+    @app.post("/login", response_class=HTMLResponse)
+    async def login_submit(
+        request: Request,
+        email: str = Form(""),
+        password: str = Form(""),
+    ) -> Response:
+        try:
+            user = _get_service().login(email, password)
+        except AccountPendingError:
+            response = _login_page("账号尚未激活，请先完成邮箱激活。", pending=True)
+            response.status_code = 403
+            return response
+        except (AuthError, ValueError):
+            response = _login_page("邮箱或密码错误。")
+            response.status_code = 401
+            return response
+        if login_handler is None:
+            return RedirectResponse("/", status_code=303)
+        return login_handler(request, user)
 
     @app.get("/register", response_class=HTMLResponse)
     async def register_page() -> HTMLResponse:
@@ -85,7 +148,11 @@ def register_auth_routes(
 <p><label>邀请码<br><input name="invite_code" type="text"></label></p>
 <p><button type="submit">注册</button></p>
 </form>
-<p><a href="/activate">已有激活码？去激活</a> · <a href="/forgot-password">忘记密码</a></p>
+<p>
+<a href="/login">已有账号？去登录</a> ·
+<a href="/activate">已有激活码？去激活</a> ·
+<a href="/forgot-password">忘记密码</a>
+</p>
 """,
         )
 
@@ -108,17 +175,39 @@ def register_auth_routes(
             return _error_page("注册失败", "邮箱格式不正确。")
         except PasswordValidationError as exc:
             return _error_page("注册失败", str(exc))
+        except EmailAlreadyExistsError:
+            return _error_page(
+                "注册失败",
+                "该邮箱已注册或待激活。若未收到激活邮件，请前往激活页重新发送激活码。",
+                links='<a href="/activate">前往激活/重发激活码</a> · <a href="/login">返回登录</a>',
+            )
         except (MailQuotaExceededError, MailCooldownError, MailDailyLimitError) as exc:
-            return _error_page("注册失败", str(exc), status_code=429)
+            return _error_page(
+                "激活邮件发送失败",
+                f"注册信息已保存，但激活邮件未发送：{exc}。请稍后前往激活页重新发送激活码。",
+                status_code=429,
+                links='<a href="/activate">前往激活/重发激活码</a>',
+            )
         except AuthError as exc:
             return _error_page("注册失败", str(exc))
         except (MailNotConfiguredError, MailConfigError):
-            return _error_page("注册失败", "邮件服务未配置，请联系管理员。", status_code=503)
+            return _error_page(
+                "注册失败",
+                "邮件服务未配置，请联系管理员。",
+                status_code=503,
+                links='<a href="/login">返回登录</a>',
+            )
         except RuntimeError as exc:
-            return _error_page("注册失败", str(exc), status_code=503)
+            return _error_page(
+                "激活邮件发送失败",
+                f"注册信息已保存，但{exc}。请稍后前往激活页重新发送激活码。",
+                status_code=503,
+                links='<a href="/activate">前往激活/重发激活码</a>',
+            )
         return _page(
             "注册成功",
-            f"<p>{escape(_REGISTER_SUCCESS)}</p><p><a href=\"/activate\">前往激活</a></p>",
+            f"<p>{escape(_REGISTER_SUCCESS)}</p>"
+            '<p><a href="/activate">前往激活</a> · <a href="/login">返回登录</a></p>',
         )
 
     @app.get("/activate", response_class=HTMLResponse)
@@ -131,7 +220,12 @@ def register_auth_routes(
 <p><label>6 位激活码<br><input name="code" type="text" maxlength="6" required></label></p>
 <p><button type="submit">激活</button></p>
 </form>
-<p><a href="/register">返回注册</a></p>
+<p><a href="/login">返回登录</a> · <a href="/register">去注册</a></p>
+<h2>没收到激活码？</h2>
+<form method="post" action="/resend-activation">
+<p><label>注册邮箱<br><input name="email" type="email" required></label></p>
+<p><button type="submit">重新发送激活码</button></p>
+</form>
 """,
         )
 
@@ -143,14 +237,62 @@ def register_auth_routes(
         try:
             _get_service().activate(email, code)
         except InvalidEmailError:
-            return _error_page("激活失败", "邮箱格式不正确。")
+            return _error_page(
+                "激活失败",
+                "邮箱格式不正确。",
+                links='<a href="/activate">返回激活页</a>',
+            )
         except InvalidActivationCodeError:
-            return _error_page("激活失败", "激活码无效或已过期。")
+            return _error_page(
+                "激活失败",
+                "激活码无效或已过期。可在激活页重新发送激活码。",
+                links='<a href="/activate">返回激活页</a>',
+            )
         except AuthError as exc:
-            return _error_page("激活失败", str(exc))
+            return _error_page(
+                "激活失败",
+                str(exc),
+                links='<a href="/activate">返回激活页</a>',
+            )
         return _page(
             "激活成功",
-            '<p>账号已激活，可以返回聊天页登录。</p><p><a href="/">前往登录</a></p>',
+            '<p>账号已激活，可以返回聊天页登录。</p><p><a href="/login">前往登录</a></p>',
+        )
+
+    @app.post("/resend-activation", response_class=HTMLResponse)
+    async def resend_activation_submit(
+        request: Request,
+        email: str = Form(""),
+    ) -> HTMLResponse:
+        if not rate_limiter.allow(_client_key(request)):
+            return _too_many()
+        try:
+            _get_service().resend_activation(email)
+        except (MailQuotaExceededError, MailCooldownError, MailDailyLimitError) as exc:
+            return _error_page(
+                "重新发送激活码",
+                str(exc),
+                status_code=429,
+                links='<a href="/activate">返回激活页</a>',
+            )
+        except (MailNotConfiguredError, MailConfigError):
+            return _error_page(
+                "重新发送激活码",
+                "邮件服务未配置，请联系管理员。",
+                status_code=503,
+                links='<a href="/activate">返回激活页</a>',
+            )
+        except RuntimeError as exc:
+            return _error_page(
+                "重新发送激活码",
+                str(exc),
+                status_code=503,
+                links='<a href="/activate">返回激活页</a>',
+            )
+        return _page(
+            "激活码已发送",
+            f"<p>{escape(_RESEND_SUCCESS)}</p>"
+            '<p><a href="/activate">返回激活</a> · <a href="/login">前往登录</a></p>',
         )
 
     @app.get("/forgot-password", response_class=HTMLResponse)
@@ -162,7 +304,7 @@ def register_auth_routes(
 <p><label>注册邮箱<br><input name="email" type="email" required></label></p>
 <p><button type="submit">发送重置邮件</button></p>
 </form>
-<p><a href="/">返回登录</a></p>
+<p><a href="/login">返回登录</a></p>
 """,
         )
 
@@ -184,7 +326,7 @@ def register_auth_routes(
             return _error_page("找回密码", str(exc), status_code=503)
         return _page(
             "邮件已发送",
-            f'<p>{escape(_RESET_SUCCESS)}</p><p><a href="/">返回登录</a></p>',
+            f'<p>{escape(_RESET_SUCCESS)}</p><p><a href="/login">返回登录</a></p>',
         )
 
     @app.get("/reset", response_class=HTMLResponse)
@@ -198,6 +340,7 @@ def register_auth_routes(
 <input name="password" type="password" minlength="8" required></label></p>
 <p><button type="submit">重置密码</button></p>
 </form>
+<p><a href="/login">返回登录</a></p>
 """,
         )
 
@@ -219,7 +362,7 @@ def register_auth_routes(
             return _error_page("重置失败", str(exc))
         return _page(
             "重置成功",
-            '<p>密码已重置，请使用新密码登录。</p><p><a href="/">前往登录</a></p>',
+            '<p>密码已重置，请使用新密码登录。</p><p><a href="/login">前往登录</a></p>',
         )
 
     _prioritize_auth_routes(app)
@@ -227,7 +370,7 @@ def register_auth_routes(
 
 
 _AUTH_PAGE_PATHS = frozenset(
-    {"/register", "/activate", "/forgot-password", "/reset"}
+    {"/login", "/register", "/activate", "/resend-activation", "/forgot-password", "/reset"}
 )
 
 
@@ -248,6 +391,7 @@ def _prioritize_auth_routes(app: FastAPI) -> None:
 
 __all__ = [
     "SENSITIVE_DATA_NOTICE",
+    "LoginHandler",
     "ServiceProvider",
     "register_auth_routes",
 ]

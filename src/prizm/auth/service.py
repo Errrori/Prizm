@@ -9,6 +9,7 @@ from prizm.auth.store import (
     DEFAULT_ACTIVATION_MAX_ATTEMPTS,
     DEFAULT_ACTIVATION_TTL_SECONDS,
     DEFAULT_RESET_TTL_SECONDS,
+    USER_STATUS_PENDING,
     AccountPendingError,
     AuthStore,
     InvalidCredentialsError,
@@ -51,7 +52,6 @@ class AuthService:
         password: str,
         invite_code: str | None = None,
     ) -> User:
-        # DEBT-037: 注册发送激活邮件失败后无重发激活码入口, 需管理员清理待激活账号。
         mailer = self._require_mailer()
         user = self._store.register_user(
             email,
@@ -66,6 +66,24 @@ class AuthService:
         )
         mailer.send_activation_code(user.email, code)
         return user
+
+    def resend_activation(self, email: str) -> bool:
+        """仅对 pending 用户重发激活码；未注册/已激活/非法邮箱返回成功但不发信。"""
+        try:
+            normalized = normalize_email(email)
+        except InvalidEmailError:
+            return True
+        user = self._store.get_user(normalized)
+        if user is None or user.status != USER_STATUS_PENDING:
+            return True
+        mailer = self._require_mailer()
+        code = self._store.issue_activation_code(
+            normalized,
+            expires_seconds=self._activation_ttl_seconds,
+            max_attempts=self._activation_max_attempts,
+        )
+        mailer.send_activation_code(normalized, code)
+        return True
 
     def activate(self, email: str, code: str) -> User:
         return self._store.activate_user(email, code)

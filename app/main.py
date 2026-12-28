@@ -11,7 +11,11 @@ from typing import Any
 import chainlit as cl
 import duckdb
 from app.streaming import run_streamed
+from chainlit.auth.cookie import set_auth_cookie
+from chainlit.auth.jwt import create_jwt
 from chainlit.server import app as chainlit_app
+from fastapi import Request, Response
+from fastapi.responses import RedirectResponse
 
 from prizm.agent.clarify import ClarifyGate, LLMAmbiguityJudge, LLMRelevanceJudge
 from prizm.agent.composer import ConclusionComposer
@@ -30,7 +34,7 @@ from prizm.agent.trace import Trace
 from prizm.auth.mailer import DirectMailMailer, MailConfigError
 from prizm.auth.routes import register_auth_routes
 from prizm.auth.service import AuthService
-from prizm.auth.store import AuthError, AuthStore
+from prizm.auth.store import AuthError, AuthStore, User
 from prizm.config import Settings, get_settings
 from prizm.datasource.base import BaseConnector
 from prizm.datasource.csv_connector import CsvConnector
@@ -111,19 +115,29 @@ def _get_auth_service(settings: Settings) -> AuthService:
     return _auth_service
 
 
-@cl.password_auth_callback
-async def password_auth_callback(username: str, password: str) -> cl.User | None:
-    # DEBT-036: Chainlit 内置登录失败只显示通用错误, 无法区分未激活并提示去激活。
-    service = _get_auth_service(get_settings())
-    try:
-        user = service.login(username, password)
-    except (AuthError, ValueError):
-        return None
+def _to_cl_user(user: User) -> cl.User:
     return cl.User(
         identifier=user.id,
         display_name=user.email,
         metadata={"email": user.email, "owner_id": user.id},
     )
+
+
+def _chainlit_login_response(request: Request, user: User) -> Response:
+    token = create_jwt(_to_cl_user(user))
+    response = RedirectResponse("/", status_code=303)
+    set_auth_cookie(request, response, token)
+    return response
+
+
+@cl.password_auth_callback
+async def password_auth_callback(username: str, password: str) -> cl.User | None:
+    service = _get_auth_service(get_settings())
+    try:
+        user = service.login(username, password)
+    except (AuthError, ValueError):
+        return None
+    return _to_cl_user(user)
 
 
 def _current_owner_id() -> str | None:
@@ -873,4 +887,5 @@ def _selected_value(response: Any) -> str | None:
 register_auth_routes(
     chainlit_app,
     service_provider=lambda: _get_auth_service(get_settings()),
+    login_handler=_chainlit_login_response,
 )

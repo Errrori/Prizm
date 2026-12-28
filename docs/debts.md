@@ -332,19 +332,19 @@
 
 
 ### DEBT-036 Chainlit 登录失败提示无法区分未激活账号
-- 状态：未还
+- 状态：已还清
 - 现状：`@cl.password_auth_callback` 对密码错误与未激活账号都返回 None，Chainlit 内置登录页只显示通用登录失败，无法按验收要求提示“去激活”。
 - 为什么简化：Chainlit password auth 回调契约只返回 User 或 None，捕获异常会被框架吞掉；先保证未激活账号被拒绝登录。
 - 触发条件：用户反馈登录失败找不到激活入口，或对外验收要求自定义登录提示前。
 - 涉及文件：app/main.py
 - 登记日期：2026-12-23
-- 还清记录：—
+- 还清记录：2026-12-28：新增自定义 `/login` HTML 路由与 POST 登录处理，未激活账号提示“账号尚未激活”并给激活/重发入口，密码错误/邮箱不存在统一提示；成功时由 `app/main.py` 注入回调签发 Chainlit JWT 并写 auth cookie；保留 `password_auth_callback` 兜底。commit 见本任务 git log。
 
 ### DEBT-037 激活邮件发送失败后无重发激活码入口
-- 状态：未还
+- 状态：已还清
 - 现状：注册流程先创建 pending 用户并消耗邀请码，再发送激活邮件；邮件发送失败后用户无法自行重发激活码，重新注册会被“邮箱已注册”拦截。
 - 为什么简化：Phase 2 需求未定义重发激活流程，先覆盖正常注册路径与邮件额度/冷却约束。
 - 触发条件：真实用户反馈未收到激活邮件，或注册邮件失败率异常时。
 - 涉及文件：src/prizm/auth/service.py, src/prizm/auth/routes.py
 - 登记日期：2026-12-23
-- 还清记录：—
+- 还清记录：2026-12-28：`AuthService` 新增 `resend_activation`（仅 pending 用户重签发作废旧码并发送，未注册/已激活/非法邮箱返回相同成功提示防枚举）；`/activate` 增加重发表单，新增 `POST /resend-activation`（IP 限流）；注册页对邮箱已存在与邮件发送失败给出重发引导。commit 见本任务 git log。

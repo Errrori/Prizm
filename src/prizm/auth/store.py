@@ -72,6 +72,17 @@ CREATE TABLE IF NOT EXISTS verification_codes (
 CREATE INDEX IF NOT EXISTS idx_verification_email_purpose
     ON verification_codes(email, purpose, id DESC);
 
+CREATE TABLE IF NOT EXISTS pending_registrations (
+    email TEXT PRIMARY KEY,
+    password_hash TEXT NOT NULL,
+    invite_code_hash TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 5
+);
+
 CREATE TABLE IF NOT EXISTS mail_usage (
     scope TEXT NOT NULL,
     day TEXT NOT NULL DEFAULT '',
@@ -115,7 +126,11 @@ class AccountPendingError(AuthError):
 
 
 class InvalidActivationCodeError(AuthError):
-    """激活码无效、已过期或尝试次数用尽。"""
+    """验证码无效、已过期或尝试次数用尽。"""
+
+
+class RegistrationMismatchError(AuthError):
+    """注册信息（密码或邀请码）与获取验证码时的快照不一致。"""
 
 
 class InvalidResetTokenError(AuthError):
@@ -308,14 +323,12 @@ class AuthStore:
             )
             return cursor.rowcount > 0
 
-    def _consume_invite(
+    def _available_invite(
         self,
         conn: sqlite3.Connection,
         code: str,
-        *,
-        user_id: str,
         now: float,
-    ) -> None:
+    ) -> InviteCode:
         row = conn.execute(
             "SELECT * FROM invite_codes WHERE code_hash = ?",
             (hash_code(code),),
@@ -325,10 +338,181 @@ class AuthStore:
         invite = _row_to_invite(row)
         if not invite.is_available(now):
             raise InvalidInviteError("邀请码无效或已过期")
+        return invite
+
+    def validate_invite(self, code: str, *, now: float | None = None) -> InviteCode:
+        timestamp = self._now_or(now)
+        with self._lock:
+            return self._available_invite(self._conn, (code or "").strip(), timestamp)
+
+    def _consume_invite(
+        self,
+        conn: sqlite3.Connection,
+        code: str,
+        *,
+        user_id: str,
+        now: float,
+    ) -> None:
+        invite = self._available_invite(conn, code, now)
         conn.execute(
             "UPDATE invite_codes SET used_by = ?, used_at = ? WHERE id = ?",
             (user_id, now, invite.id),
         )
+
+    # ---- 分步注册: 先发验证码, 全部校验通过后创建 active 用户并消耗邀请码 ----
+
+    def issue_registration_code(
+        self,
+        email: str,
+        password: str,
+        invite_code: str | None = None,
+        *,
+        invite_required: bool = True,
+        expires_seconds: int = DEFAULT_ACTIVATION_TTL_SECONDS,
+        max_attempts: int = DEFAULT_ACTIVATION_MAX_ATTEMPTS,
+        now: float | None = None,
+    ) -> str:
+        normalized = normalize_email(email)
+        if expires_seconds <= 0:
+            raise ValueError("expires_seconds 必须大于 0")
+        if max_attempts <= 0:
+            raise ValueError("max_attempts 必须大于 0")
+        password_hash = hash_password(password)
+        invite = (invite_code or "").strip()
+        if invite_required and not invite:
+            raise InviteRequiredError("注册需要邀请码")
+        timestamp = self._now_or(now)
+        code = generate_activation_code()
+        code_hash = hash_verification_code(code)
+        invite_hash = hash_code(invite)
+        with self._lock, self._conn:
+            existing = self._conn.execute(
+                "SELECT 1 FROM users WHERE email = ?",
+                (normalized,),
+            ).fetchone()
+            if existing is not None:
+                raise EmailAlreadyExistsError("该邮箱已注册")
+            if invite_required:
+                self._available_invite(self._conn, invite, timestamp)
+            self._conn.execute(
+                """
+                INSERT INTO pending_registrations (
+                    email, password_hash, invite_code_hash, code_hash,
+                    created_at, expires_at, attempts, max_attempts
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+                ON CONFLICT(email) DO UPDATE SET
+                    password_hash = excluded.password_hash,
+                    invite_code_hash = excluded.invite_code_hash,
+                    code_hash = excluded.code_hash,
+                    created_at = excluded.created_at,
+                    expires_at = excluded.expires_at,
+                    attempts = 0,
+                    max_attempts = excluded.max_attempts
+                """,
+                (
+                    normalized,
+                    password_hash,
+                    invite_hash,
+                    code_hash,
+                    timestamp,
+                    timestamp + expires_seconds,
+                    max_attempts,
+                ),
+            )
+        return code
+
+    def complete_registration(
+        self,
+        email: str,
+        password: str,
+        invite_code: str | None,
+        code: str,
+        *,
+        invite_required: bool = True,
+        now: float | None = None,
+    ) -> User:
+        normalized = normalize_email(email)
+        timestamp = self._now_or(now)
+        invite = (invite_code or "").strip()
+        if invite_required and not invite:
+            raise InviteRequiredError("注册需要邀请码")
+        user_id = uuid.uuid4().hex
+        with self._lock, self._conn:
+            pending = self._conn.execute(
+                "SELECT * FROM pending_registrations WHERE email = ?",
+                (normalized,),
+            ).fetchone()
+            if pending is None:
+                raise InvalidActivationCodeError("验证码无效或已过期")
+            if not verify_password(password, str(pending["password_hash"])):
+                raise RegistrationMismatchError("注册信息已变更，请重新获取验证码")
+            if hash_code(invite) != str(pending["invite_code_hash"]):
+                raise RegistrationMismatchError("注册信息已变更，请重新获取验证码")
+            expires_at = float(pending["expires_at"])
+            attempts = int(pending["attempts"])
+            max_attempts = int(pending["max_attempts"])
+            if expires_at <= timestamp or attempts >= max_attempts:
+                self._conn.execute(
+                    "DELETE FROM pending_registrations WHERE email = ?",
+                    (normalized,),
+                )
+                self._conn.commit()
+                raise InvalidActivationCodeError("验证码无效或已过期")
+            if not verify_verification_code((code or "").strip(), str(pending["code_hash"])):
+                attempts += 1
+                if attempts >= max_attempts:
+                    self._conn.execute(
+                        "DELETE FROM pending_registrations WHERE email = ?",
+                        (normalized,),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE pending_registrations SET attempts = ? WHERE email = ?",
+                        (attempts, normalized),
+                    )
+                self._conn.commit()
+                raise InvalidActivationCodeError("验证码无效或已过期")
+            existing = self._conn.execute(
+                "SELECT 1 FROM users WHERE email = ?",
+                (normalized,),
+            ).fetchone()
+            if existing is not None:
+                self._conn.execute(
+                    "DELETE FROM pending_registrations WHERE email = ?",
+                    (normalized,),
+                )
+                self._conn.commit()
+                raise EmailAlreadyExistsError("该邮箱已注册")
+            if invite_required:
+                self._consume_invite(
+                    self._conn,
+                    invite,
+                    user_id=user_id,
+                    now=timestamp,
+                )
+            self._conn.execute(
+                """
+                INSERT INTO users (id, email, password_hash, status, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    normalized,
+                    str(pending["password_hash"]),
+                    USER_STATUS_ACTIVE,
+                    timestamp,
+                ),
+            )
+            self._conn.execute(
+                "DELETE FROM pending_registrations WHERE email = ?",
+                (normalized,),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+        assert row is not None
+        return _row_to_user(row)
 
     def register_user(
         self,
@@ -763,6 +947,7 @@ __all__ = [
     "MailDailyLimitError",
     "MailQuotaExceededError",
     "MailReservation",
+    "RegistrationMismatchError",
     "User",
     "UserNotFoundError",
     "normalize_email",

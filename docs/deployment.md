@@ -129,7 +129,7 @@ Docker 容器 prizm（单进程）
 | `scripts/manage_invites.py`（新增） | 管理员命令行生成/查看/吊销一次性邀请码（可设过期与备注），只输出一次明文并入库哈希 |
 | `src/prizm/auth/mailer.py`（新增） | DirectMail SMTP 发送（`smtpdm.aliyun.com:465` SSL，账号/发信地址/密码只来自环境变量）；发送前原子占用总额度并检查单邮箱冷却/每日上限，计数持久化，超限抛明确错误；日志脱敏 |
 | `src/prizm/config.py` | 新增 DirectMail 与认证配置：`PRIZM_SMTP_HOST/PORT/USER/PASSWORD/FROM_ADDR/FROM_NAME`、`PRIZM_AUTH_DB_PATH`、`PRIZM_MAIL_TOTAL_LIMIT`（默认 1800）、`PRIZM_INVITE_REQUIRED`（默认 true）、`PRIZM_USER_DAILY_TOKEN_BUDGET` |
-| `.chainlit/config.toml` + `app/main.py` | 启用 Chainlit password auth：`@cl.password_auth_callback` 校验邮箱+bcrypt；自定义 FastAPI 路由挂注册页/激活页/忘记密码/重置页；登录页加入“请勿上传敏感数据”说明；未激活账号拒绝登录并提示去激活；必须设置 `CHAINLIT_AUTH_SECRET`（用 `chainlit create-secret` 生成，只放服务器 `.env`） |
+| `.chainlit/config.toml` + `app/main.py` | 启用 Chainlit password auth：`@cl.password_auth_callback` 校验邮箱+bcrypt；自定义 FastAPI 路由挂登录页/单页分步注册页（确认邀请码→获取/重发验证码→完成注册）/忘记密码/重置页；登录页加入“请勿上传敏感数据”说明；未激活账号拒绝登录并提示；必须设置 `CHAINLIT_AUTH_SECRET`（用 `chainlit create-secret` 生成，只放服务器 `.env`） |
 | `src/prizm/session/store.py` | `sessions` 表新增 `owner_id` 字段与启动时迁移；`list_recent / restore / delete` 按 owner 校验，越权返回不可见 |
 | `src/prizm/session/restore.py` | 恢复时校验归属；上传文件按 `owner_id/session_id` 命名空间隔离 |
 | `src/prizm/session/cleanup.py` | 按用户归属清理文件、会话、checkpoint（或按 TTL 全量清理并校验归属） |
@@ -139,13 +139,13 @@ Docker 容器 prizm（单进程）
 
 认证流程要点：
 
-- 注册：邮箱 + 密码 + 邀请码 → 校验邀请码（存在、未用、未过期）→ 创建 `pending` 用户并原子消耗邀请码 → 生成 6 位激活码（15 分钟有效，最多 5 次尝试）发邮件 → 激活后置 `active`。
-- 激活码/重置码只存哈希；重置链接 token 一次性、30 分钟有效，重置后使该用户全部旧重置令牌失效。
+- 注册：单页填写邮箱 + 密码 + 邀请码 → 点击确认校验（存在、未用、未过期，不创建用户/不消耗邀请码）→ 展开验证码并获取/重发（6 位验证码，15 分钟有效，最多 5 次尝试；重发覆盖旧码）→ 四项全部通过后事务内消耗邀请码并创建 `active` 用户；历史 `pending` 账号与旧 `/activate` 页面已移除，测试账号统一清空。
+- 验证码/重置码只存哈希；重置链接 token 一次性、30 分钟有效，重置后使该用户全部旧重置令牌失效。
 - 登录：仅 `active` 用户可登录；失败提示不区分“邮箱不存在/密码错误”；密码最小长度 8 位；bcrypt 哈希。
 - Chainlit 登录前置条件：启用 password auth 时必须设置环境变量 `CHAINLIT_AUTH_SECRET`（随机长字符串，可用 `chainlit create-secret` 生成；只写服务器 `.env`，更换后所有已登录会话失效）；未设置会导致容器启动报 `ValueError: You must provide a JWT secret`。
 - 密码找回：输入邮箱 → 仅当邮箱已注册且 `active` 时发送重置邮件（对未注册邮箱也返回相同成功提示，防枚举），受邮件配额与冷却约束。
 - 旧数据迁移：Phase 2 上线前清空 `/data` 的测试会话、上传文件、checkpoint（已确认，不需要迁移归属）。
-- 已实现入口：`src/prizm/auth/`（`AuthStore` / `AuthService` / `DirectMailMailer` / 路由）、`scripts/manage_invites.py`（`generate` / `list` / `revoke`）、Chainlit `@cl.password_auth_callback` 与 `/register`、`/activate`、`/forgot-password`、`/reset` 页面；会话表已自动迁移 `owner_id`，上传文件按 `<owner_id>/<session_id>` 隔离，checkpoint thread 带 owner 前缀，用户每日 token 配额与全局额度同时生效。
+- 已实现入口：`src/prizm/auth/`（`AuthStore` / `AuthService` / `DirectMailMailer` / 路由）、`scripts/manage_invites.py`（`generate` / `list` / `revoke`）、Custom 登录页 `/login`（提交后签发 Chainlit JWT cookie）与 `/register`（`POST /register/confirm`、`POST /register/send-code`）、`/forgot-password`、`/reset` 页面；会话表已自动迁移 `owner_id`，上传文件按 `<owner_id>/<session_id>` 隔离，checkpoint thread 带 owner 前缀，用户每日 token 配额与全局额度同时生效。
 
 ### 5.3 Phase 3：可选增强（待确认）
 
@@ -161,7 +161,7 @@ Docker 容器 prizm（单进程）
 - 应用只监听 `127.0.0.1:8000`，不直接开放 8000。
 - Nginx：HTTPS + HTTP→HTTPS 跳转、HSTS、隐藏版本号、限流、请求体限制 25m、WebSocket 升级头。
 - Phase 1 Basic Auth：强随机密码、bcrypt 哈希（`htpasswd`）、私信分发、定期轮换，绝不写进公开文章；Phase 2 上线后移除 Basic Auth（已确认）。
-- Phase 2 登录：邮箱 + 密码 + 邀请码注册 + 邮箱激活；重置走邮件令牌。
+- Phase 2 登录：邮箱 + 密码 + 邀请码注册 + 邮箱验证码；重置走邮件令牌。
 
 ### 6.2 容器与主机
 

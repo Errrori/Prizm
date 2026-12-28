@@ -348,3 +348,4 @@
 - 涉及文件：src/prizm/auth/service.py, src/prizm/auth/routes.py
 - 登记日期：2026-12-23
 - 还清记录：2026-12-28：`AuthService` 新增 `resend_activation`（仅 pending 用户重签发作废旧码并发送，未注册/已激活/非法邮箱返回相同成功提示防枚举）；`/activate` 增加重发表单，新增 `POST /resend-activation`（IP 限流）；注册页对邮箱已存在与邮件发送失败给出重发引导。commit 见本任务 git log。
+- 追加记录：2026-12-28 后续改为单页分步注册：校验邮箱/密码/邀请码通过后展开验证码输入框，获取/重发验证码内嵌注册页；全部通过才事务消耗邀请码并创建 active 用户；已移除 `/activate` 与 `/resend-activation`。

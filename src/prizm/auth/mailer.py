@@ -102,11 +102,11 @@ class DirectMailMailer:
     def send_activation_code(self, email: str, code: str) -> None:
         body = (
             "你好，\n\n"
-            f"你的 Prizm 邮箱激活码是：{code}\n"
+            f"你的 Prizm 注册邮箱验证码是：{code}\n"
             "验证码 15 分钟内有效，最多可尝试 5 次。\n\n"
             "如果这不是你本人的操作，请忽略本邮件。\n"
         )
-        self._send(email, "Prizm 邮箱激活码", body)
+        self._send(email, "Prizm 注册邮箱验证码", body)
 
     def send_reset_link(self, email: str, link: str) -> None:
         body = (

@@ -12,7 +12,7 @@
 ## 当前阶段
 MVP、150 题评测集、流式反馈、真实模型全量复跑、LangGraph 主链路、P0 拒答门禁、
 会话持久化、LLM 结构化输出统一、部署 Phase 0/1，以及 Phase 2 认证与多租户代码已完成；
-自定义登录页与激活重发入口已补齐；Phase 1/Phase 2 服务器上线验收待执行；467 项单测全绿。
+自定义登录页与单页分步注册（确认邀请码→获取/重发验证码→完成注册）已补齐；Phase 1/Phase 2 服务器上线验收待执行；468 项单测全绿。
 
 ## 已完成
 - 任务 0-1/0-2：项目骨架、评测 JSONL/指标、10 题最小评测集
@@ -30,7 +30,7 @@ MVP、150 题评测集、流式反馈、真实模型全量复跑、LangGraph 主
 - 任务 20-3：Chainlit password auth（需配置 `CHAINLIT_AUTH_SECRET`）、注册/激活/忘记密码/重置 HTML 路由（优先于 Chainlit SPA catch-all）、IP 滑窗限流、登录页敏感数据提示
 - 任务 20-4：多租户隔离——`owner_id` 迁移与会话过滤、归属校验、上传文件按 owner/session 隔离、checkpoint owner 前缀清理（DEBT-033 还清）
 - 任务 20-5：按用户每日 token 配额（`SqliteUserUsageLedger` + `CombinedUsageLedger`）接入 app 与 Docker 默认路径
-- 任务 20-6：自定义 `/login` 页统一登录/注册/激活/找回导航并区分未激活提示（DEBT-036 还清）；激活页与 `POST /resend-activation` 重发激活码（DEBT-037 还清）
+- 任务 20-6：自定义 `/login` 页统一登录/注册/找回导航并区分未激活提示（DEBT-036 还清）；注册页单页分步（确认邀请码→获取/重发验证码→四项齐全才消耗邀请码创建 active 用户，移除旧 `/activate`）（DEBT-037 还清）
 
 ## 进行中
 - 无
@@ -51,7 +51,7 @@ MVP、150 题评测集、流式反馈、真实模型全量复跑、LangGraph 主
 ## 关键入口
 - 需求：docs/requirements.md ｜ 架构：docs/architecture.md ｜ 部署：docs/deployment.md
 - 技术债：docs/debts.md ｜ 待办：docs/backlog.md
-- 测试：`uv run pytest`（本机 `.venv\Scripts\python.exe -m pytest`，当前 467 项）｜ 启动：`uv run chainlit run app/main.py`
+- 测试：`uv run pytest`（本机 `.venv\Scripts\python.exe -m pytest`，当前 468 项）｜ 启动：`uv run chainlit run app/main.py`
 - 容器：`bash deploy/docker-run.sh`；部署配置：`deploy/`（nginx / compose / cleanup.sh / backup.sh / crontab.example）
 - 会话持久化：`PRIZM_SESSION_DB_PATH`、`PRIZM_CHECKPOINT_DB_PATH`、`PRIZM_SESSION_TTL_DAYS`
 - 认证配置：`PRIZM_AUTH_DB_PATH`、`PRIZM_INVITE_REQUIRED`、`PRIZM_USER_DAILY_TOKEN_BUDGET`、`PRIZM_SMTP_*`、`PRIZM_MAIL_TOTAL_LIMIT`

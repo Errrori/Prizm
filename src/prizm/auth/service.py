@@ -1,19 +1,21 @@
-"""认证业务流程：注册、激活、登录、密码找回/重置。"""
+"""认证业务流程：注册（分步校验+验证码）、登录、密码找回/重置。"""
 
 from __future__ import annotations
 
 from urllib.parse import quote
 
 from prizm.auth.mailer import Mailer
+from prizm.auth.security import validate_password
 from prizm.auth.store import (
     DEFAULT_ACTIVATION_MAX_ATTEMPTS,
     DEFAULT_ACTIVATION_TTL_SECONDS,
     DEFAULT_RESET_TTL_SECONDS,
-    USER_STATUS_PENDING,
     AccountPendingError,
     AuthStore,
+    EmailAlreadyExistsError,
     InvalidCredentialsError,
     InvalidEmailError,
+    InviteRequiredError,
     MailQuotaExceededError,
     User,
     normalize_email,
@@ -46,47 +48,57 @@ class AuthService:
     def store(self) -> AuthStore:
         return self._store
 
-    def register(
+    def validate_registration(
         self,
         email: str,
         password: str,
         invite_code: str | None = None,
-    ) -> User:
+    ) -> None:
+        """校验邮箱、密码与邀请码；不创建用户、不消耗邀请码。"""
+        normalized = normalize_email(email)
+        validate_password(password)
+        invite = (invite_code or "").strip()
+        if self._invite_required and not invite:
+            raise InviteRequiredError("注册需要邀请码")
+        if self._store.get_user(normalized) is not None:
+            raise EmailAlreadyExistsError("该邮箱已注册")
+        if self._invite_required:
+            self._store.validate_invite(invite)
+
+    def send_registration_code(
+        self,
+        email: str,
+        password: str,
+        invite_code: str | None = None,
+    ) -> None:
+        """再次校验后写入待注册记录并发送 6 位验证码（可重发覆盖旧码）。"""
+        self.validate_registration(email, password, invite_code)
         mailer = self._require_mailer()
-        user = self._store.register_user(
+        code = self._store.issue_registration_code(
             email,
             password,
             invite_code,
             invite_required=self._invite_required,
-        )
-        code = self._store.issue_activation_code(
-            user.email,
             expires_seconds=self._activation_ttl_seconds,
             max_attempts=self._activation_max_attempts,
         )
-        mailer.send_activation_code(user.email, code)
-        return user
+        mailer.send_activation_code(normalize_email(email), code)
 
-    def resend_activation(self, email: str) -> bool:
-        """仅对 pending 用户重发激活码；未注册/已激活/非法邮箱返回成功但不发信。"""
-        try:
-            normalized = normalize_email(email)
-        except InvalidEmailError:
-            return True
-        user = self._store.get_user(normalized)
-        if user is None or user.status != USER_STATUS_PENDING:
-            return True
-        mailer = self._require_mailer()
-        code = self._store.issue_activation_code(
-            normalized,
-            expires_seconds=self._activation_ttl_seconds,
-            max_attempts=self._activation_max_attempts,
+    def complete_registration(
+        self,
+        email: str,
+        password: str,
+        invite_code: str | None,
+        code: str,
+    ) -> User:
+        """验证码与快照全部匹配后，原子消费邀请码并创建 active 用户。"""
+        return self._store.complete_registration(
+            email,
+            password,
+            invite_code,
+            code,
+            invite_required=self._invite_required,
         )
-        mailer.send_activation_code(normalized, code)
-        return True
-
-    def activate(self, email: str, code: str) -> User:
-        return self._store.activate_user(email, code)
 
     def login(self, email: str, password: str) -> User:
         return self._store.authenticate(email, password)

@@ -1,4 +1,4 @@
-"""认证服务流程单测：注册 -> 激活 -> 登录 -> 找回/重置，含防枚举与限流。"""
+"""认证业务流程单测：分步注册、验证码、登录、找回/重置与页面路由。"""
 
 from __future__ import annotations
 
@@ -12,14 +12,18 @@ from starlette.testclient import TestClient
 
 from prizm.auth.ratelimit import SlidingWindowLimiter
 from prizm.auth.routes import register_auth_routes
+from prizm.auth.security import PasswordValidationError
 from prizm.auth.service import AuthService
 from prizm.auth.store import (
-    AccountPendingError,
     AuthStore,
+    EmailAlreadyExistsError,
     InvalidActivationCodeError,
     InvalidCredentialsError,
+    InvalidEmailError,
     InvalidInviteError,
+    InviteRequiredError,
     MailCooldownError,
+    RegistrationMismatchError,
     User,
 )
 
@@ -42,53 +46,152 @@ def _service(tmp_path: Path) -> tuple[AuthService, AuthStore, _FakeMailer]:
     return AuthService(store, mailer=mailer), store, mailer
 
 
-def test_register_activate_login_and_reset_flow(tmp_path: Path) -> None:
+def _complete_user(
+    service: AuthService,
+    store: AuthStore,
+    mailer: _FakeMailer,
+    email: str,
+    password: str,
+) -> User:
+    _, invite_code = store.create_invite()
+    service.send_registration_code(email, password, invite_code)
+    code = mailer.activations[-1][1]
+    return service.complete_registration(email, password, invite_code, code)
+
+
+def test_register_confirm_send_code_complete_login_and_reset_flow(tmp_path: Path) -> None:
     service, store, mailer = _service(tmp_path)
     try:
-        invite, invite_code = store.create_invite()
-        assert invite.is_available(0.0) is True
-        user = service.register("a@example.com", "password123", invite_code)
-        assert user.status == "pending"
+        _, invite_code = store.create_invite()
+        service.validate_registration("a@example.com", "password123", invite_code)
+        assert store.get_user("a@example.com") is None
+        assert store.list_invites()[0].used_at is None
+
+        service.send_registration_code("a@example.com", "password123", invite_code)
         assert mailer.activations[0][0] == "a@example.com"
         activation_code = mailer.activations[0][1]
-        with pytest.raises(AccountPendingError):
-            service.login("a@example.com", "password123")
-        with pytest.raises(InvalidInviteError):
-            service.register("b@example.com", "password123", invite_code)
+        assert store.get_user("a@example.com") is None
+        assert store.list_invites()[0].used_at is None
 
-        assert service.activate("a@example.com", activation_code).status == "active"
+        with pytest.raises(InvalidCredentialsError):
+            service.login("a@example.com", "password123")
         with pytest.raises(InvalidActivationCodeError):
-            service.activate("a@example.com", activation_code)
+            service.complete_registration(
+                "a@example.com",
+                "password123",
+                invite_code,
+                "000000",
+            )
+        assert store.get_user("a@example.com") is None
+
+        user = service.complete_registration(
+            "a@example.com",
+            "password123",
+            invite_code,
+            activation_code,
+        )
+        assert user.status == "active"
+        assert store.get_user("a@example.com") is not None
+        assert store.list_invites()[0].used_at is not None
+        with pytest.raises(InvalidInviteError):
+            service.validate_registration("b@example.com", "password123", invite_code)
+
         assert service.login("a@example.com", "password123").email == "a@example.com"
         with pytest.raises(InvalidCredentialsError):
             service.login("a@example.com", "wrong-password")
 
-        assert service.request_password_reset("a@example.com", base_url="https://p.example") is True
-        assert len(mailer.resets) == 1
-        reset_link = mailer.resets[0][1]
-        token = parse_qs(urlparse(reset_link).query)["token"][0]
-        service.reset_password(token, "newpassword123")
-        assert service.login("a@example.com", "newpassword123").email == "a@example.com"
+        service.request_password_reset("a@example.com", base_url="https://example.com")
+        link = mailer.resets[0][1]
+        token = parse_qs(urlparse(link).query)["token"][0]
+        user = service.reset_password(token, "newpassword123")
+        assert service.login("a@example.com", "newpassword123").email == user.email
         with pytest.raises(InvalidCredentialsError):
             service.login("a@example.com", "password123")
     finally:
         store.close()
 
 
-def test_password_reset_does_not_leak_unregistered_or_pending_email(tmp_path: Path) -> None:
+def test_validate_registration_errors(tmp_path: Path) -> None:
     service, store, mailer = _service(tmp_path)
     try:
-        assert service.request_password_reset("missing@example.com") is True
-        assert mailer.resets == []
-        _, code = store.create_invite()
-        service.register("pending@example.com", "password123", code)
-        assert service.request_password_reset("pending@example.com") is True
-        assert mailer.resets == []
+        _, invite_code = store.create_invite()
+        with pytest.raises(InviteRequiredError):
+            service.validate_registration("a@example.com", "password123", "")
+        with pytest.raises(InvalidEmailError):
+            service.validate_registration("not-an-email", "password123", invite_code)
+        with pytest.raises(PasswordValidationError):
+            service.validate_registration("a@example.com", "short", invite_code)
+        with pytest.raises(InvalidInviteError):
+            service.validate_registration("a@example.com", "password123", "bad-invite")
+
+        _complete_user(service, store, mailer, "done@example.com", "password123")
+        with pytest.raises(EmailAlreadyExistsError):
+            service.validate_registration("done@example.com", "password123", invite_code)
     finally:
         store.close()
 
 
-def test_register_route_activate_and_reset_pages(tmp_path: Path) -> None:
+def test_complete_registration_mismatch_resend_invalidates_old_code(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    codes = iter(["111111", "222222"])
+    monkeypatch.setattr("prizm.auth.store.generate_activation_code", lambda: next(codes))
+    service, store, mailer = _service(tmp_path)
+    try:
+        _, invite_code = store.create_invite()
+        _, invite2 = store.create_invite()
+        service.send_registration_code("a@example.com", "password123", invite_code)
+
+        with pytest.raises(RegistrationMismatchError):
+            service.complete_registration(
+                "a@example.com",
+                "changedpassword",
+                invite_code,
+                "111111",
+            )
+        with pytest.raises(RegistrationMismatchError):
+            service.complete_registration(
+                "a@example.com",
+                "password123",
+                invite2,
+                "111111",
+            )
+        assert store.list_invites()[1].used_at is None
+
+        service.send_registration_code("a@example.com", "password123", invite_code)
+        assert mailer.activations[-1] == ("a@example.com", "222222")
+        with pytest.raises(InvalidActivationCodeError):
+            service.complete_registration(
+                "a@example.com",
+                "password123",
+                invite_code,
+                "111111",
+            )
+        user = service.complete_registration(
+            "a@example.com",
+            "password123",
+            invite_code,
+            "222222",
+        )
+        assert user.status == "active"
+    finally:
+        store.close()
+
+
+def test_password_reset_does_not_leak_unregistered_email(tmp_path: Path) -> None:
+    service, store, mailer = _service(tmp_path)
+    try:
+        assert service.request_password_reset("missing@example.com") is True
+        assert mailer.resets == []
+        _complete_user(service, store, mailer, "a@example.com", "password123")
+        assert service.request_password_reset("a@example.com") is True
+        assert len(mailer.resets) == 1
+    finally:
+        store.close()
+
+
+def test_register_route_flow_and_reset_pages(tmp_path: Path) -> None:
     service, store, mailer = _service(tmp_path)
     try:
         _, invite_code = store.create_invite()
@@ -103,36 +206,92 @@ def test_register_route_activate_and_reset_pages(tmp_path: Path) -> None:
         page = client.get("/register")
         assert page.status_code == 200
         assert "请勿上传包含敏感个人信息或商业机密的数据" in page.text
+        assert "点击确认" in page.text
+        assert "获取验证码" in page.text
+        assert "完成注册" in page.text
+        assert 'id="verification-row" style="display:none;"' in page.text
 
-        response = client.post(
-            "/register",
+        confirm = client.post(
+            "/register/confirm",
             data={
                 "email": "a@example.com",
                 "password": "password123",
                 "invite_code": invite_code,
             },
         )
-        assert response.status_code == 200
-        assert "注册成功" in response.text
-        activation_code = mailer.activations[0][1]
+        assert confirm.status_code == 200
+        assert confirm.json() == {"ok": True}
+        assert store.get_user("a@example.com") is None
+        assert store.list_invites()[0].used_at is None
 
-        response = client.post(
-            "/activate",
-            data={"email": "a@example.com", "code": activation_code},
-        )
-        assert response.status_code == 200
-        assert "激活成功" in response.text
-
-        response = client.post(
-            "/register",
+        bad_confirm = client.post(
+            "/register/confirm",
             data={
-                "email": "b@example.com",
+                "email": "a@example.com",
+                "password": "password123",
+                "invite_code": "bad",
+            },
+        )
+        assert bad_confirm.status_code == 400
+        assert bad_confirm.json()["ok"] is False
+        assert "邀请码无效或已过期" in bad_confirm.json()["message"]
+
+        sent = client.post(
+            "/register/send-code",
+            data={
+                "email": "a@example.com",
                 "password": "password123",
                 "invite_code": invite_code,
             },
         )
-        assert response.status_code == 400
-        assert "邀请码无效或已过期" in response.text
+        assert sent.status_code == 200
+        assert sent.json()["ok"] is True
+        assert sent.json()["cooldown_seconds"] == 60
+        activation_code = mailer.activations[0][1]
+        assert store.get_user("a@example.com") is None
+        assert store.list_invites()[0].used_at is None
+
+        wrong = client.post(
+            "/register",
+            data={
+                "email": "a@example.com",
+                "password": "password123",
+                "invite_code": invite_code,
+                "code": "000000",
+            },
+        )
+        assert wrong.status_code == 400
+        assert "验证码无效或已过期" in wrong.text
+        assert 'value="a@example.com"' in wrong.text
+        assert 'id="verification-row" style="display:block;"' in wrong.text
+        assert store.get_user("a@example.com") is None
+        assert store.list_invites()[0].used_at is None
+
+        done = client.post(
+            "/register",
+            data={
+                "email": "a@example.com",
+                "password": "password123",
+                "invite_code": invite_code,
+                "code": activation_code,
+            },
+        )
+        assert done.status_code == 200
+        assert "注册成功" in done.text
+        assert 'href="/login"' in done.text
+        assert store.get_user("a@example.com") is not None
+        assert store.list_invites()[0].used_at is not None
+
+        duplicate = client.post(
+            "/register/confirm",
+            data={
+                "email": "a@example.com",
+                "password": "password123",
+                "invite_code": invite_code,
+            },
+        )
+        assert duplicate.status_code == 400
+        assert "该邮箱已注册" in duplicate.json()["message"]
 
         response = client.post("/forgot-password", data={"email": "a@example.com"})
         assert response.status_code == 200
@@ -148,6 +307,75 @@ def test_register_route_activate_and_reset_pages(tmp_path: Path) -> None:
         assert response.status_code == 200
         assert "重置成功" in response.text
         assert service.login("a@example.com", "newpassword123").email == "a@example.com"
+    finally:
+        store.close()
+
+
+def test_register_send_code_mail_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, store, mailer = _service(tmp_path)
+    try:
+        _, invite_code = store.create_invite()
+        app = FastAPI()
+        register_auth_routes(
+            app,
+            service_provider=lambda: service,
+            limiter=SlidingWindowLimiter(100, 60),
+        )
+        client = TestClient(app)
+        payload = {
+            "email": "a@example.com",
+            "password": "password123",
+            "invite_code": invite_code,
+        }
+
+        def raise_cooldown(email: str, code: str) -> None:
+            raise MailCooldownError("邮件发送过于频繁，请稍后再试")
+
+        monkeypatch.setattr(mailer, "send_activation_code", raise_cooldown)
+        cooled = client.post("/register/send-code", data=payload)
+        assert cooled.status_code == 429
+        assert cooled.json()["retry_after_seconds"] == 60
+        assert "邮件发送过于频繁" in cooled.json()["message"]
+
+        def raise_runtime(email: str, code: str) -> None:
+            raise RuntimeError("邮件发送失败，请稍后重试")
+
+        monkeypatch.setattr(mailer, "send_activation_code", raise_runtime)
+        failed = client.post("/register/send-code", data=payload)
+        assert failed.status_code == 503
+        assert failed.json()["retry_after_seconds"] == 60
+        assert "邮件发送失败" in failed.json()["message"]
+    finally:
+        store.close()
+
+
+def test_register_send_code_without_mailer_returns_503(tmp_path: Path) -> None:
+    store = AuthStore(tmp_path / "auth-nomail.sqlite3")
+    try:
+        _, invite_code = store.create_invite()
+        service = AuthService(store, mailer=None)
+        app = FastAPI()
+        register_auth_routes(
+            app,
+            service_provider=lambda: service,
+            limiter=SlidingWindowLimiter(100, 60),
+        )
+        client = TestClient(app)
+        response = client.post(
+            "/register/send-code",
+            data={
+                "email": "a@example.com",
+                "password": "password123",
+                "invite_code": invite_code,
+            },
+        )
+        assert response.status_code == 503
+        assert "邮件服务未配置" in response.json()["message"]
+        assert store.get_user("a@example.com") is None
+        assert store.list_invites()[0].used_at is None
     finally:
         store.close()
 
@@ -226,24 +454,24 @@ def test_auth_page_navigation_links(tmp_path: Path) -> None:
         assert login.status_code == 200
         assert "请勿上传包含敏感个人信息或商业机密的数据" in login.text
         assert 'href="/register"' in login.text
-        assert 'href="/activate"' in login.text
         assert 'href="/forgot-password"' in login.text
+        assert "/activate" not in login.text
 
         register = client.get("/register")
         assert 'href="/login"' in register.text
-        assert 'href="/activate"' in register.text
         assert 'href="/forgot-password"' in register.text
-
-        activate = client.get("/activate")
-        assert 'href="/login"' in activate.text
-        assert 'href="/register"' in activate.text
-        assert 'action="/resend-activation"' in activate.text
+        assert 'id="confirm-invite"' in register.text
+        assert 'id="send-code"' in register.text
+        assert "/activate" not in register.text
 
         forgot = client.get("/forgot-password")
         assert 'href="/login"' in forgot.text
 
         reset = client.get("/reset?token=t")
         assert 'href="/login"' in reset.text
+
+        assert client.get("/activate").status_code == 404
+        assert client.post("/resend-activation", data={"email": "a@example.com"}).status_code == 404
     finally:
         store.close()
 
@@ -253,8 +481,8 @@ def test_login_route_pending_prompt_and_credentials(tmp_path: Path) -> None:
     logged_in: list[str] = []
     try:
         _, invite_code = store.create_invite()
-        service.register("a@example.com", "password123", invite_code)
-        activation_code = mailer.activations[0][1]
+        store.register_user("legacy@example.com", "password123", invite_code)
+        _, invite2 = store.create_invite()
 
         app = FastAPI()
 
@@ -272,16 +500,16 @@ def test_login_route_pending_prompt_and_credentials(tmp_path: Path) -> None:
 
         pending = client.post(
             "/login",
-            data={"email": "a@example.com", "password": "password123"},
+            data={"email": "legacy@example.com", "password": "password123"},
         )
         assert pending.status_code == 403
         assert "账号尚未激活" in pending.text
-        assert 'href="/activate"' in pending.text
+        assert "/activate" not in pending.text
         assert logged_in == []
 
         wrong = client.post(
             "/login",
-            data={"email": "a@example.com", "password": "wrong-password"},
+            data={"email": "legacy@example.com", "password": "wrong-password"},
         )
         assert wrong.status_code == 401
         assert "邮箱或密码错误" in wrong.text
@@ -294,7 +522,13 @@ def test_login_route_pending_prompt_and_credentials(tmp_path: Path) -> None:
         assert unknown.status_code == 401
         assert "邮箱或密码错误" in unknown.text
 
-        service.activate("a@example.com", activation_code)
+        service.send_registration_code("a@example.com", "password123", invite2)
+        service.complete_registration(
+            "a@example.com",
+            "password123",
+            invite2,
+            mailer.activations[0][1],
+        )
         ok = client.post(
             "/login",
             data={"email": "a@example.com", "password": "password123"},
@@ -305,146 +539,3 @@ def test_login_route_pending_prompt_and_credentials(tmp_path: Path) -> None:
         assert logged_in == ["a@example.com"]
     finally:
         store.close()
-
-
-def test_resend_activation_issues_new_code_and_invalidates_old(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    codes = iter(["111111", "222222"])
-    monkeypatch.setattr("prizm.auth.store.generate_activation_code", lambda: next(codes))
-    service, store, mailer = _service(tmp_path)
-    try:
-        _, invite_code = store.create_invite()
-        service.register("a@example.com", "password123", invite_code)
-        assert mailer.activations[0][1] == "111111"
-
-        assert service.resend_activation("unknown@example.com") is True
-        assert service.resend_activation("not-an-email") is True
-        assert len(mailer.activations) == 1
-
-        assert service.resend_activation("a@example.com") is True
-        assert mailer.activations[-1] == ("a@example.com", "222222")
-        with pytest.raises(InvalidActivationCodeError):
-            service.activate("a@example.com", "111111")
-        assert service.activate("a@example.com", "222222").status == "active"
-
-        assert service.resend_activation("a@example.com") is True
-        assert len(mailer.activations) == 2
-    finally:
-        store.close()
-
-
-def test_resend_activation_route_success_and_errors(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    codes = iter(["111111", "222222", "333333", "444444"])
-    monkeypatch.setattr("prizm.auth.store.generate_activation_code", lambda: next(codes))
-    service, store, mailer = _service(tmp_path)
-    try:
-        _, invite_code = store.create_invite()
-        service.register("a@example.com", "password123", invite_code)
-        app = FastAPI()
-        register_auth_routes(
-            app,
-            service_provider=lambda: service,
-            limiter=SlidingWindowLimiter(100, 60),
-        )
-        client = TestClient(app)
-
-        unknown = client.post("/resend-activation", data={"email": "nobody@example.com"})
-        assert unknown.status_code == 200
-        assert "已重新发送激活码" in unknown.text
-        assert len(mailer.activations) == 1
-
-        sent = client.post("/resend-activation", data={"email": "a@example.com"})
-        assert sent.status_code == 200
-        assert "已重新发送激活码" in sent.text
-        assert 'href="/login"' in sent.text
-        assert mailer.activations[-1] == ("a@example.com", "222222")
-
-        def raise_cooldown(email: str, code: str) -> None:
-            raise MailCooldownError("邮件发送过于频繁，请稍后再试")
-
-        monkeypatch.setattr(mailer, "send_activation_code", raise_cooldown)
-        cooled = client.post("/resend-activation", data={"email": "a@example.com"})
-        assert cooled.status_code == 429
-        assert "邮件发送过于频繁" in cooled.text
-
-        def raise_runtime(email: str, code: str) -> None:
-            raise RuntimeError("邮件发送失败，请稍后重试")
-
-        monkeypatch.setattr(mailer, "send_activation_code", raise_runtime)
-        failed = client.post("/resend-activation", data={"email": "a@example.com"})
-        assert failed.status_code == 503
-        assert "邮件发送失败" in failed.text
-    finally:
-        store.close()
-
-
-def test_register_duplicate_and_mail_failure_hints(tmp_path: Path) -> None:
-    service, store, _ = _service(tmp_path)
-    try:
-        _, invite1 = store.create_invite()
-        _, invite2 = store.create_invite()
-        app = FastAPI()
-        register_auth_routes(
-            app,
-            service_provider=lambda: service,
-            limiter=SlidingWindowLimiter(100, 60),
-        )
-        client = TestClient(app)
-        first = client.post(
-            "/register",
-            data={
-                "email": "a@example.com",
-                "password": "password123",
-                "invite_code": invite1,
-            },
-        )
-        assert first.status_code == 200
-
-        duplicate = client.post(
-            "/register",
-            data={
-                "email": "a@example.com",
-                "password": "password123",
-                "invite_code": invite2,
-            },
-        )
-        assert duplicate.status_code == 400
-        assert "已注册或待激活" in duplicate.text
-        assert 'href="/activate"' in duplicate.text
-    finally:
-        store.close()
-
-    failing_store = AuthStore(tmp_path / "auth-fail.sqlite3")
-    try:
-        _, invite = failing_store.create_invite()
-
-        class _FailingMailer(_FakeMailer):
-            def send_activation_code(self, email: str, code: str) -> None:
-                raise RuntimeError("邮件发送失败，请稍后重试")
-
-        failing_service = AuthService(failing_store, mailer=_FailingMailer())
-        app = FastAPI()
-        register_auth_routes(
-            app,
-            service_provider=lambda: failing_service,
-            limiter=SlidingWindowLimiter(100, 60),
-        )
-        client = TestClient(app)
-        response = client.post(
-            "/register",
-            data={
-                "email": "b@example.com",
-                "password": "password123",
-                "invite_code": invite,
-            },
-        )
-        assert response.status_code == 503
-        assert "注册信息已保存" in response.text
-        assert 'href="/activate"' in response.text
-    finally:
-        failing_store.close()
